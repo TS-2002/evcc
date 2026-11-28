@@ -98,22 +98,21 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 	site.batteryPowerPrev = nil
 	if site.fromTo(batteryMode, api.BatteryCharge) {
 		if names, charge, discharge := site.powerBatteries(); len(names) > 0 {
-			if limit, ok := site.batteryChargeTarget(charge, discharge); ok && site.metersValid {
-				site.batteryPowerPrev = new(limit)
+			if lo, hi, ok := site.batteryChargeBounds(charge, discharge); ok && site.metersValid {
+				site.batteryPowerPrev = new(hi)
 
 				// grid and battery are not read at the same instant. Rise only when two cycles agree, fall at
 				// once: noise never adds headroom, and what caution leaves unused the slot budget catches up.
 				if prev != nil {
-					limit = min(limit, *prev)
+					hi = min(hi, *prev)
 				}
+				lo = min(lo, hi)
 
-				target := limit
+				// applyBatteryMode reserves what is written
+				target := hi
 				if ext != nil {
-					target = externalChargeTarget(*ext, limit, charge, discharge)
+					target = externalChargeTarget(*ext, lo, hi, charge, discharge)
 				}
-
-				// the circuit and its parents cap the charge increase, applyBatteryMode reserves what is written
-				target = site.capBatteryCharge(target)
 
 				site.batteryPowerTarget = &target
 			} else {
@@ -145,31 +144,6 @@ func (site *Site) batteryChargeMeasured(power float64) float64 {
 		return 0
 	}
 	return max(0, -power)
-}
-
-// capBatteryCharge caps the charge increase of the power controlled batteries by the circuit and its parents
-func (site *Site) capBatteryCharge(target float64) float64 {
-	c := site.circuit
-	if c == nil || target <= 0 {
-		return target
-	}
-
-	old := site.batteryChargeMeasured(site.state().battery.Power)
-
-	if target <= old {
-		return target
-	}
-
-	granted := c.ValidatePower(old, target)
-
-	// shortcut: three-phase battery, as in the start gate of #34401
-	if current := grid.PowerToCurrent(granted, 3); current > 0 {
-		if available := c.ValidateCurrent(grid.PowerToCurrent(old, 3), current); available < current {
-			granted = min(granted, grid.CurrentToPower(available, 3))
-		}
-	}
-
-	return granted
 }
 
 // reserveBatteryCharge reserves the charge increase of a battery whose charge setpoint is applied, so loadpoints

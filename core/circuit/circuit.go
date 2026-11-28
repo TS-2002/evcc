@@ -29,10 +29,11 @@ type Circuit struct {
 	meter    api.Meter     // meter to determine current power
 	timeout  time.Duration
 
-	maxCurrent    float64                 // max allowed current
-	maxPower      float64                 // max allowed power
-	getMaxCurrent func() (float64, error) // dynamic max allowed current
-	getMaxPower   func() (float64, error) // dynamic max allowed power
+	maxCurrent     float64                 // max allowed current
+	maxPower       float64                 // max allowed power
+	maxExportPower float64                 // max allowed export power, 0 = none
+	getMaxCurrent  func() (float64, error) // dynamic max allowed current
+	getMaxPower    func() (float64, error) // dynamic max allowed power
 
 	current float64
 	power   float64
@@ -53,14 +54,15 @@ func init() {
 // NewConfigurableFromConfig creates a new circuit from config
 func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.Circuit, error) {
 	cc := struct {
-		Title         string         // title
-		ParentRef     string         `mapstructure:"parent"` // parent circuit reference
-		MeterRef      string         `mapstructure:"meter"`  // meter reference
-		MaxCurrent    float64        // the max allowed current
-		MaxPower      float64        // the max allowed power
-		GetMaxCurrent *plugin.Config // dynamic max allowed current
-		GetMaxPower   *plugin.Config // dynamic max allowed power
-		Timeout       time.Duration  // timeout between meter updates
+		Title          string         // title
+		ParentRef      string         `mapstructure:"parent"` // parent circuit reference
+		MeterRef       string         `mapstructure:"meter"`  // meter reference
+		MaxCurrent     float64        // the max allowed current
+		MaxPower       float64        // the max allowed power
+		MaxExportPower float64        // the max allowed export power
+		GetMaxCurrent  *plugin.Config // dynamic max allowed current
+		GetMaxPower    *plugin.Config // dynamic max allowed power
+		Timeout        time.Duration  // timeout between meter updates
 	}{
 		Timeout: time.Minute,
 	}
@@ -87,6 +89,8 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.C
 	if err != nil {
 		return nil, err
 	}
+
+	circuit.SetMaxExportPower(cc.MaxExportPower)
 
 	circuit.getMaxPower, err = cc.GetMaxPower.FloatGetter(ctx)
 	if err != nil {
@@ -232,6 +236,20 @@ func (c *Circuit) SetMaxPower(power float64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.maxPower = power
+}
+
+// GetMaxExportPower returns the max export power setting, 0 = none
+func (c *Circuit) GetMaxExportPower() float64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.maxExportPower
+}
+
+// SetMaxExportPower sets the max export power, 0 = none
+func (c *Circuit) SetMaxExportPower(power float64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.maxExportPower = power
 }
 
 // GetMaxCurrent returns the max current setting
@@ -415,6 +433,77 @@ func (c *Circuit) ValidatePower(old, new float64) float64 {
 	}
 
 	return c.parent.ValidatePower(old, new)
+}
+
+// Blind reports a circuit whose meter has timed out: its power or current is treated as overload
+func (c *Circuit) Blind() bool {
+	return c.power >= math.MaxFloat64/2 || c.current >= math.MaxFloat64/2
+}
+
+// ValidateSignedPower validates the signed power request of a participant that consumes (positive) or feeds
+// (negative), like a battery. Consumption is capped to the import headroom and lowered below zero when the circuit
+// is over its limit, feeding is capped to the export headroom; the import limit wins if both conflict. A meterless
+// circuit sums loadpoints only: it cannot measure the participant's feeding, so it neither asks for feeding nor
+// caps it. A blind circuit allows no increase.
+func (c *Circuit) ValidateSignedPower(old, new float64) float64 {
+	if c.Blind() {
+		new = min(old, new)
+	} else {
+		metered := c.HasMeter()
+
+		if maxExport := c.GetMaxExportPower(); maxExport > 0 && metered {
+			// export after the change: -(power + new - old)
+			if limit := old - maxExport - c.power; new < limit {
+				c.log.DEBUG.Printf("validate signed power: %.0fW + (%.0fW -> %.0fW) exports over %.0fW, capped at %.0fW", c.power, old, new, maxExport, limit)
+				new = limit
+			}
+		}
+
+		if maxPower := c.EffectiveMaxPower(); maxPower != 0 {
+			reservedPower, _ := c.reserved()
+			limit := old + maxPower - c.power - reservedPower
+			if !metered {
+				limit = max(0, limit)
+			}
+
+			if new > limit {
+				c.log.DEBUG.Printf("validate signed power: %.0fW + (%.0fW -> %.0fW) > %.0fW capped at %.0fW", c.power, old, new, maxPower, limit)
+				new = limit
+			}
+		}
+	}
+
+	if c.parent == nil {
+		return new
+	}
+
+	return c.parent.ValidateSignedPower(old, new)
+}
+
+// ValidateSignedCurrent validates the signed phase current request of a participant that consumes (positive) or
+// feeds (negative). Consumption is capped to the current headroom and lowered below zero when the circuit is over
+// its limit; a meterless circuit never asks for feeding. A blind circuit allows no increase.
+func (c *Circuit) ValidateSignedCurrent(old, new float64) float64 {
+	if c.Blind() {
+		new = min(old, new)
+	} else if maxCurrent := c.GetMaxCurrent(); maxCurrent != 0 {
+		_, reservedCurrent := c.reserved()
+		limit := old + maxCurrent - c.current - reservedCurrent
+		if !c.HasMeter() {
+			limit = max(0, limit)
+		}
+
+		if new > limit {
+			c.log.DEBUG.Printf("validate signed current: %.3gA + (%.3gA -> %.3gA) > %.3gA capped at %.3gA", c.current, old, new, maxCurrent, limit)
+			new = limit
+		}
+	}
+
+	if c.parent == nil {
+		return new
+	}
+
+	return c.parent.ValidateSignedCurrent(old, new)
 }
 
 // ValidateCurrent validates current request

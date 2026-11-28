@@ -262,3 +262,95 @@ func TestCircuitReservationParent(t *testing.T) {
 	assert.Equal(t, 4000.0, other.ValidatePower(0, 11000))
 	assert.Equal(t, 12.0, other.ValidateCurrent(0, 16))
 }
+
+// TestCircuitValidateSignedPower guards the signed validation of a battery against import and export headroom
+// (spec S3.4, acceptance criteria of step 3)
+func TestCircuitValidateSignedPower(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		meterless bool
+		maxExport float64
+		power     float64 // measured circuit power, negative exports
+		old, new  float64 // participant power, negative feeds
+		expect    float64
+	}{
+		{"grid charging, headroom 3 kW, request 5 kW", false, 0, 7000, 0, 5000, 3000},
+		{"overloaded circuit asks for discharging", false, 0, 12000, 0, 0, -2000},
+		{"export limit 2 kW, measured 1 kW export, 5 kW discharge request adds at most 1 kW", false, 2000, -1000, 0, -5000, -1000},
+		{"export overhang reduces discharging", false, 2000, -3000, -4000, -4000, -3000},
+		{"no export limit allows full discharging", false, 0, -1000, 0, -5000, -5000},
+		{"meterless circuit never asks for discharging", true, 0, 12000, 0, 0, 0},
+		{"meterless circuit does not cap discharging", true, 2000, 0, 0, -5000, -5000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+
+			var meter api.Meter
+			var lp []api.CircuitLoad
+			if !tc.meterless {
+				m := api.NewMockMeter(ctrl)
+				m.EXPECT().CurrentPower().Return(tc.power, nil)
+				meter = m
+			}
+
+			c, err := New(util.NewLogger("foo"), "foo", 0, 10000, meter, 0)
+			require.NoError(t, err)
+			c.SetMaxExportPower(tc.maxExport)
+
+			if tc.meterless {
+				lp = []api.CircuitLoad{fakeLoad{c, tc.power}}
+			}
+
+			require.NoError(t, c.Update(lp))
+			assert.Equal(t, tc.expect, c.ValidateSignedPower(tc.old, tc.new))
+		})
+	}
+}
+
+// TestCircuitValidateSignedPowerParent guards that the smaller headroom of circuit and parents wins
+func TestCircuitValidateSignedPowerParent(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	pm := api.NewMockMeter(ctrl)
+	parent, err := New(util.NewLogger("foo"), "parent", 0, 6000, pm, 0)
+	require.NoError(t, err)
+
+	cm := api.NewMockMeter(ctrl)
+	child, err := New(util.NewLogger("foo"), "child", 0, 10000, cm, 0)
+	require.NoError(t, err)
+	require.NoError(t, child.setParent(parent))
+
+	pm.EXPECT().CurrentPower().Return(2000.0, nil)
+	cm.EXPECT().CurrentPower().Return(1000.0, nil)
+	require.NoError(t, parent.Update(nil))
+
+	// child allows 9 kW, parent 4 kW
+	assert.Equal(t, 4000.0, child.ValidateSignedPower(0, 5000))
+}
+
+// TestCircuitBlind guards that a circuit whose meter timed out reports blind and allows no increase
+func TestCircuitBlind(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	m := api.NewMockMeter(ctrl)
+	c, err := New(util.NewLogger("foo"), "foo", 0, 10000, m, time.Nanosecond)
+	require.NoError(t, err)
+
+	m.EXPECT().CurrentPower().Return(0.0, errors.New("timeout")).AnyTimes()
+	time.Sleep(time.Millisecond)
+	assert.Error(t, c.Update(nil))
+
+	assert.True(t, c.Blind())
+	assert.Equal(t, 1000.0, c.ValidateSignedPower(1000, 5000))
+	assert.Equal(t, -2000.0, c.ValidateSignedPower(1000, -2000))
+}
+
+// fakeLoad is a loadpoint drawing a fixed power on a circuit
+type fakeLoad struct {
+	circuit api.Circuit
+	power   float64
+}
+
+func (l fakeLoad) GetCircuit() api.Circuit     { return l.circuit }
+func (l fakeLoad) GetChargePower() float64     { return l.power }
+func (l fakeLoad) GetMaxPhaseCurrent() float64 { return 0 }

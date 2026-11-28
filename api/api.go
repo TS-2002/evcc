@@ -307,6 +307,13 @@ type Circuit interface {
 	Update([]CircuitLoad) error
 	ValidateCurrent(old, new float64) float64
 	ValidatePower(old, new float64) float64
+	// ValidateSignedPower validates a signed request of a participant that consumes (positive) or feeds (negative)
+	// against the import and export headroom of the circuit and its parents
+	ValidateSignedPower(old, new float64) float64
+	// ValidateSignedCurrent validates a signed phase current request against the circuit and its parents
+	ValidateSignedCurrent(old, new float64) float64
+	// Blind reports a circuit whose meter has timed out
+	Blind() bool
 	// Reserve records power and current granted in this cycle that the measurement does not show yet. Validate
 	// offers only the rest, Update clears the reservations. Parents reserve as well.
 	// Contract: reserve only what is applied and will be measured in the next cycle. Participants regulated before

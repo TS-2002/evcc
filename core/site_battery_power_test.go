@@ -48,6 +48,11 @@ func powerCircuitFunc(ctrl *gomock.Controller, power func() float64) *api.MockCi
 		return min(new, max(0, old+10000-power()))
 	}).AnyTimes()
 	c.EXPECT().ValidateCurrent(gomock.Any(), gomock.Any()).DoAndReturn(func(_, new float64) float64 { return new }).AnyTimes()
+	c.EXPECT().ValidateSignedPower(gomock.Any(), gomock.Any()).DoAndReturn(func(old, new float64) float64 {
+		return min(new, old+10000-power())
+	}).AnyTimes()
+	c.EXPECT().ValidateSignedCurrent(gomock.Any(), gomock.Any()).DoAndReturn(func(_, new float64) float64 { return new }).AnyTimes()
+	c.EXPECT().Blind().DoAndReturn(func() bool { return power() >= math.MaxFloat64/2 }).AnyTimes()
 	c.EXPECT().Reserve(gomock.Any(), gomock.Any()).AnyTimes()
 	return c
 }
@@ -247,20 +252,21 @@ func TestExternalChargeTarget(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		setpoint float64 // positive discharges
-		limit    float64 // load managed charge limit, positive charges
+		lo, hi   float64 // load managed bounds, positive charges
 		expect   float64 // positive charges
 	}{
-		{"charge within limit", -2000, 5000, 2000},
-		{"charge capped by load management", -4000, 1500, 1500},
-		{"charge capped by battery", -9000, 9000, 5000},
-		{"idle", 0, 5000, 0},
-		{"discharge", 2000, 5000, -2000},
-		{"discharge capped by battery", 9000, 5000, -3000},
-		{"overload turns charging into discharging", -2000, -2500, -2500},
-		{"overload discharges further", 1000, -2500, -2500},
+		{"charge within limit", -2000, -3000, 5000, 2000},
+		{"charge capped by load management", -4000, -3000, 1500, 1500},
+		{"charge capped by battery", -9000, -3000, 9000, 5000},
+		{"idle", 0, -3000, 5000, 0},
+		{"discharge", 2000, -3000, 5000, -2000},
+		{"discharge capped by battery", 9000, -3000, 5000, -3000},
+		{"discharge capped by export limit", 2000, -1000, 5000, -1000},
+		{"overload turns charging into discharging", -2000, -3000, -2500, -2500},
+		{"overload discharges further", 1000, -3000, -2500, -2500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expect, externalChargeTarget(tc.setpoint, tc.limit, 5000, 3000))
+			assert.Equal(t, tc.expect, externalChargeTarget(tc.setpoint, tc.lo, tc.hi, 5000, 3000))
 		})
 	}
 }
@@ -446,6 +452,38 @@ func TestBatteryHeldReservesNothing(t *testing.T) {
 
 	// car is offered the full headroom
 	assert.Equal(t, 8000.0, c.ValidatePower(0, 11000))
+
+	ctrl.Finish()
+}
+
+// TestBatteryExternalDischargeExportLimit guards that a discharge setpoint is capped by the circuit's export limit:
+// 2 kW allowed, 1 kW already exported, 5 kW requested ⇒ the battery discharges 1 kW (spec S3.4)
+func TestBatteryExternalDischargeExportLimit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	m := api.NewMockMeter(ctrl)
+	c, err := circuit.New(util.NewLogger("foo"), "foo", 0, 10000, m, 0)
+	assert.NoError(t, err)
+	c.SetMaxExportPower(2000)
+
+	m.EXPECT().CurrentPower().Return(-1000.0, nil)
+	assert.NoError(t, c.Update(nil))
+
+	bat, batCon, batPow := powerBattery(ctrl)
+	batCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	batPow.EXPECT().SetBatteryPower(1000.0)
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+		circuit:       c,
+		metersValid:   true,
+	}
+
+	discharge := 5000.0
+	assert.NoError(t, site.SetBatteryPowerExternal(&discharge))
+	site.updateBatteryMode(false, false, api.Rate{})
 
 	ctrl.Finish()
 }

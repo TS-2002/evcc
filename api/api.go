@@ -307,6 +307,9 @@ type Circuit interface {
 	Update([]CircuitLoad) error
 	ValidateCurrent(old, new float64) float64
 	ValidatePower(old, new float64) float64
+	// Reserve records power and current granted in this cycle that the measurement does not show yet. Validate
+	// offers only the rest, Update clears the reservations. Parents reserve as well.
+	Reserve(power, current float64)
 }
 
 // HEMS exposes the runtime state of the home energy management system.

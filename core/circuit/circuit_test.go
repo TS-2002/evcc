@@ -209,3 +209,56 @@ func TestCircuitPowersFailure(t *testing.T) {
 	assert.Equal(t, 5.0, c.GetMaxPhaseCurrent(), "unsigned current")
 	assert.Equal(t, 1000.0, pc.GetChargePower(), "parent updated")
 }
+
+// TestCircuitReservation guards andig's example: 10 kW circuit, 2 kW house, a battery granted 5 kW grid charging
+// leaves only 3 kW for a car in the same cycle, before the meter shows the battery. The next cycle measures again.
+func TestCircuitReservation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	m := api.NewMockMeter(ctrl)
+	c, err := New(util.NewLogger("foo"), "foo", 0, 10000, m, 0)
+	require.NoError(t, err)
+
+	m.EXPECT().CurrentPower().Return(2000.0, nil)
+	require.NoError(t, c.Update(nil))
+
+	// battery granted and reserved
+	assert.Equal(t, 5000.0, c.ValidatePower(0, 5000))
+	c.Reserve(5000, 0)
+
+	// car is offered the rest
+	assert.Equal(t, 3000.0, c.ValidatePower(0, 11000))
+
+	// next cycle: the meter shows the charging battery, the reservation is gone
+	m.EXPECT().CurrentPower().Return(7000.0, nil)
+	require.NoError(t, c.Update(nil))
+	assert.Equal(t, 3000.0, c.ValidatePower(0, 11000))
+}
+
+// TestCircuitReservationParent guards that a reservation in a child also counts in its parents and that
+// current is reserved like power
+func TestCircuitReservationParent(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	// meterless parent sums its children
+	parent, err := New(util.NewLogger("foo"), "parent", 32, 10000, nil, 0)
+	require.NoError(t, err)
+
+	cm := api.NewMockMeter(ctrl)
+	child, err := New(util.NewLogger("foo"), "child", 0, 0, cm, 0)
+	require.NoError(t, err)
+	require.NoError(t, child.setParent(parent))
+
+	other, err := New(util.NewLogger("foo"), "other", 0, 0, nil, 0)
+	require.NoError(t, err)
+	require.NoError(t, other.setParent(parent))
+
+	cm.EXPECT().CurrentPower().Return(0.0, nil)
+	require.NoError(t, parent.Update(nil))
+
+	child.Reserve(6000, 20)
+
+	// a sibling sees the parent's reservation
+	assert.Equal(t, 4000.0, other.ValidatePower(0, 11000))
+	assert.Equal(t, 12.0, other.ValidateCurrent(0, 16))
+}

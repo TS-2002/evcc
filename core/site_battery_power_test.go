@@ -239,3 +239,125 @@ func TestBatteryGridChargePowerRiseSlow(t *testing.T) {
 
 	ctrl.Finish()
 }
+
+// TestExternalChargeTarget guards that an external setpoint is followed within the battery limits, never charges
+// more than load management allows and discharges further when load management requires it
+func TestExternalChargeTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		setpoint float64 // positive discharges
+		limit    float64 // load managed charge limit, positive charges
+		expect   float64 // positive charges
+	}{
+		{"charge within limit", -2000, 5000, 2000},
+		{"charge capped by load management", -4000, 1500, 1500},
+		{"charge capped by battery", -9000, 9000, 5000},
+		{"idle", 0, 5000, 0},
+		{"discharge", 2000, 5000, -2000},
+		{"discharge capped by battery", 9000, 5000, -3000},
+		{"overload turns charging into discharging", -2000, -2500, -2500},
+		{"overload discharges further", 1000, -2500, -2500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expect, externalChargeTarget(tc.setpoint, tc.limit, 5000, 3000))
+		})
+	}
+}
+
+// TestBatteryExternalPower guards the external power setpoint end to end: it is written with its sign, load
+// management lowers charging, a new external mode replaces it and releasing it returns the battery to normal
+func TestBatteryExternalPower(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	bat, batCon, batPow := powerBattery(ctrl)
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+		circuit:       powerCircuit(ctrl, 8000), // headroom 5000 with the battery's 3 kW
+		metersValid:   true,
+		siteState:     siteState{battery: types.BatteryState{Power: -3000}},
+	}
+
+	gomock.InOrder(
+		// entering power control goes through normal once
+		batCon.EXPECT().SetBatteryMode(api.BatteryNormal),
+		batPow.EXPECT().SetBatteryPower(1500.0),  // discharge as requested
+		batPow.EXPECT().SetBatteryPower(-5000.0), // charge request above the headroom: capped
+		batCon.EXPECT().SetBatteryMode(api.BatteryNormal),
+	)
+
+	discharge := 1500.0
+	assert.NoError(t, site.SetBatteryPowerExternal(&discharge))
+	site.updateBatteryMode(false, false, api.Rate{})
+	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
+
+	charge := -7000.0
+	assert.NoError(t, site.SetBatteryPowerExternal(&charge))
+	site.updateBatteryMode(false, false, api.Rate{})
+
+	// an external mode replaces the setpoint
+	assert.NoError(t, site.SetBatteryModeExternal(api.BatteryCharge))
+	assert.Nil(t, site.GetBatteryPowerExternal())
+
+	// releasing returns to normal
+	assert.NoError(t, site.SetBatteryPowerExternal(nil))
+	site.updateBatteryMode(false, false, api.Rate{})
+	assert.Equal(t, api.BatteryNormal, site.GetBatteryMode())
+
+	ctrl.Finish()
+}
+
+// TestBatteryExternalPowerRejected guards that a setpoint needs a battery with a power setpoint and a finite value
+func TestBatteryExternalPowerRejected(t *testing.T) {
+	site := &Site{log: util.NewLogger("foo")}
+	p := 1000.0
+	assert.ErrorIs(t, site.SetBatteryPowerExternal(&p), ErrBatteryControlNotAvailable)
+
+	ctrl := gomock.NewController(t)
+	bat, _, _ := powerBattery(ctrl)
+	site.batteryMeters = []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)}
+	nan := math.NaN()
+	assert.Error(t, site.SetBatteryPowerExternal(&nan))
+}
+
+// TestBatteryExternalPowerWatchdog guards that external control expires after a minute and that a refresh right
+// after an expiry, before normal mode was applied, starts a new watchdog instead of running without one
+func TestBatteryExternalPowerWatchdog(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bat, _, _ := powerBattery(ctrl)
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+	}
+
+	expire := func() {
+		site.Lock()
+		site.batteryModeExternalTimer = time.Now().Add(-2 * time.Minute)
+		site.Unlock()
+	}
+
+	p := 2000.0
+	assert.NoError(t, site.SetBatteryPowerExternal(&p))
+	assert.True(t, site.batteryModeWatchdog)
+
+	// not yet expired
+	assert.False(t, site.batteryModeWatchdogExpired())
+
+	expire()
+	assert.True(t, site.batteryModeWatchdogExpired())
+	assert.Nil(t, site.GetBatteryPowerExternal())
+	assert.Equal(t, api.BatteryUnknown, site.GetBatteryModeExternal())
+	assert.False(t, site.batteryModeWatchdog)
+	assert.False(t, site.batteryModeExternalTimer.IsZero(), "timer stays set until normal mode is applied")
+
+	// refresh before normal mode was applied: a new watchdog must run
+	assert.NoError(t, site.SetBatteryPowerExternal(&p))
+	assert.True(t, site.batteryModeWatchdog)
+
+	expire()
+	assert.True(t, site.batteryModeWatchdogExpired())
+	assert.Nil(t, site.GetBatteryPowerExternal())
+}

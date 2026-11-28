@@ -435,6 +435,41 @@
         }
       }
     },
+    "/batterypower": {
+      "delete": {
+        "operationId": "disableExternalBatteryPower",
+        "summary": "Disable external battery power",
+        "description": "Releases the battery to normal, default evcc control behavior is restored",
+        "tags": [
+          "battery"
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/NumberResult"
+          }
+        }
+      }
+    },
+    "/batterypower/{power}": {
+      "post": {
+        "operationId": "setExternalBatteryPower",
+        "summary": "Set external battery power",
+        "description": "Sets the power of all batteries with a power setpoint in W, signed like the battery meter: positive discharges, negative charges, 0 holds the battery idle. Load management lowers charging to what the circuit and the grid import limit allow and discharges further when they are exceeded. Discharging can feed the grid. Overrules the external battery mode. Resets after 60s, the external system has to call this endpoint regularly.",
+        "tags": [
+          "battery"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/signedPower"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/NumberResult"
+          }
+        }
+      }
+    },
     "/buffersoc/{soc}": {
       "post": {
         "operationId": "setBufferSoc",
@@ -6060,6 +6095,11 @@
             "description": "Grid import limit as 15-min average in W for battery grid charging, 0 = disabled.",
             "type": "number"
           },
+          "batteryPowerExternal": {
+            "description": "External battery power setpoint in W, positive discharges, null without one. Resets after 60 s.",
+            "type": "number",
+            "nullable": true
+          },
           "profilePercentile": {
             "description": "Percentile of the historic energy profiles used for demand prediction in %, e.g. 50 = median. Null uses the average.",
             "type": "number",
@@ -6502,6 +6542,16 @@
         "required": true,
         "schema": {
           "$ref": "#/components/schemas/Power"
+        }
+      },
+      "signedPower": {
+        "name": "power",
+        "description": "Power in W, positive discharges, negative charges",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "number",
+          "format": "float"
         }
       },
       "energy": {

@@ -72,34 +72,45 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 		site.batteryChargeStopPower = 0
 	}
 
-	// put battery into holddischarge mode when charging is active and HEMS dimmed
-	if dimmed := hems.Dimmed(site.hems); site.fromTo(batteryMode, api.BatteryCharge) && dimmed != nil && *dimmed {
+	// an external power setpoint runs in charge mode, discharging when positive
+	ext := site.GetBatteryPowerExternal()
+	extDischarge := site.fromTo(batteryMode, api.BatteryCharge) && ext != nil && *ext > 0
+
+	// put battery into holddischarge mode when charging is active and HEMS dimmed; a discharge setpoint lowers
+	// consumption and stays
+	if dimmed := hems.Dimmed(site.hems); site.fromTo(batteryMode, api.BatteryCharge) && !extDischarge && dimmed != nil && *dimmed {
 		site.log.DEBUG.Println("battery mode: HEMS dimmed")
 		batteryMode = api.BatteryHoldDischarge
 	}
 
 	// stop discharging to grid when HEMS curtailed production, but keep self-consumption
-	if curtailed := hems.Curtailed(site.hems); site.fromTo(batteryMode, api.BatteryDischarge) && curtailed != nil && *curtailed {
+	if curtailed := hems.Curtailed(site.hems); (site.fromTo(batteryMode, api.BatteryDischarge) || extDischarge) && curtailed != nil && *curtailed {
 		site.log.DEBUG.Println("battery mode: HEMS curtailed")
 		batteryMode = api.BatteryNormal
 	}
 
 	// load management: power controlled batteries charge with exactly the headroom of the circuit and the
-	// slot's import budget, down to 0 W and to discharging when the circuit or the budget is exceeded. Without
-	// a valid measurement they are released to normal, the device controls itself again. Batteries without a
-	// setpoint keep the start/stop gate, released to normal instead of holddischarge.
+	// slot's import budget, down to 0 W and to discharging when the circuit or the budget is exceeded. An
+	// external power setpoint is followed as far as that limit allows. Without a valid measurement they are
+	// released to normal, the device controls itself again. Batteries without a setpoint keep the start/stop
+	// gate, released to normal instead of holddischarge.
 	site.batteryPowerTarget = nil
 	prev := site.batteryPowerPrev
 	site.batteryPowerPrev = nil
 	if site.fromTo(batteryMode, api.BatteryCharge) {
 		if names, charge, discharge := site.powerBatteries(); len(names) > 0 {
-			if target, ok := site.batteryChargeTarget(charge, discharge); ok && site.metersValid {
-				site.batteryPowerPrev = new(target)
+			if limit, ok := site.batteryChargeTarget(charge, discharge); ok && site.metersValid {
+				site.batteryPowerPrev = new(limit)
 
 				// grid and battery are not read at the same instant. Rise only when two cycles agree, fall at
 				// once: noise never adds headroom, and what caution leaves unused the slot budget catches up.
 				if prev != nil {
-					target = min(target, *prev)
+					limit = min(limit, *prev)
+				}
+
+				target := limit
+				if ext != nil {
+					target = externalChargeTarget(*ext, limit, charge, discharge)
 				}
 
 				site.batteryPowerTarget = &target
@@ -398,7 +409,14 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 				m = devices[i]
 			}
 
-			hold, err := site.batterySocLimitReached(dev, m, fromToDischarge)
+			// a power setpoint holds at the bound of its direction: the min soc reserve when it discharges.
+			// Setpoints around 0 W count as charging, noise must not flip the bound every cycle.
+			discharge := fromToDischarge
+			if share, ok := shares[dev.Config().Name]; ok && fromToCharge {
+				discharge = share < -batteryPowerDeadband
+			}
+
+			hold, err := site.batterySocLimitReached(dev, m, discharge)
 			if err != nil && !errors.Is(err, api.ErrNotAvailable) {
 				return err
 			}

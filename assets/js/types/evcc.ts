@@ -257,6 +257,8 @@ export interface State {
   gridExportLimit?: number;
   /** Grid import limit as 15-min average in W for battery grid charging, 0 = disabled. */
   gridImportLimit?: number;
+  /** External battery power setpoint in W, positive discharges, null without one. Resets after 60 s. */
+  batteryPowerExternal?: number | null;
   /** Percentile of the historic energy profiles used for demand prediction in %, e.g. 50 = median. Null uses the average. */
   profilePercentile?: number | null;
   /** Share of green energy in home consumption, between 0 and 1. */

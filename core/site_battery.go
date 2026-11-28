@@ -112,8 +112,8 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 					target = externalChargeTarget(*ext, limit, charge, discharge)
 				}
 
-				// the circuit and its parents cap the charge increase and reserve it for this cycle
-				target = site.reserveBatteryCharge(target)
+				// the circuit and its parents cap the charge increase, applyBatteryMode reserves what is written
+				target = site.capBatteryCharge(target)
 
 				site.batteryPowerTarget = &target
 			} else {
@@ -138,19 +138,23 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 	}
 }
 
-// reserveBatteryCharge caps the charge increase of the power controlled batteries by the circuit and its parents
-// and reserves it, so loadpoints regulated later in the cycle are offered only the rest. A metered circuit already
-// measures the present charging, a meterless one sums loadpoints only and needs the whole charge power reserved.
-func (site *Site) reserveBatteryCharge(target float64) float64 {
+// batteryChargeMeasured returns the charge power of a battery that the circuit measures already: a metered circuit
+// measures the present charging, a meterless one sums loadpoints only
+func (site *Site) batteryChargeMeasured(power float64) float64 {
+	if site.circuit == nil || !site.circuit.HasMeter() {
+		return 0
+	}
+	return max(0, -power)
+}
+
+// capBatteryCharge caps the charge increase of the power controlled batteries by the circuit and its parents
+func (site *Site) capBatteryCharge(target float64) float64 {
 	c := site.circuit
 	if c == nil || target <= 0 {
 		return target
 	}
 
-	var old float64
-	if c.HasMeter() {
-		old = max(0, -site.state().battery.Power)
-	}
+	old := site.batteryChargeMeasured(site.state().battery.Power)
 
 	if target <= old {
 		return target
@@ -165,11 +169,21 @@ func (site *Site) reserveBatteryCharge(target float64) float64 {
 		}
 	}
 
-	if increase := granted - old; increase > 0 {
-		c.Reserve(increase, grid.PowerToCurrent(increase, 3))
+	return granted
+}
+
+// reserveBatteryCharge reserves the charge increase of a battery whose charge setpoint is applied, so loadpoints
+// regulated later in the cycle are offered only the rest. Reserved is what the battery is set to, not what was
+// requested: a battery held at its soc bound reserves nothing.
+func (site *Site) reserveBatteryCharge(share float64, m types.Measurement) {
+	if site.circuit == nil {
+		return
 	}
 
-	return granted
+	// shortcut: three-phase battery, as in the start gate of #34401
+	if increase := share - site.batteryChargeMeasured(m.Power); increase > 0 {
+		site.circuit.Reserve(increase, grid.PowerToCurrent(increase, 3))
+	}
 }
 
 // requiredBatteryMode determines required battery mode based on grid charge/discharge and rate
@@ -485,6 +499,11 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 				}
 
 				site.batteryModeApplied[name] = api.BatteryCharge
+				var m types.Measurement
+				if i < len(devices) {
+					m = devices[i]
+				}
+				site.reserveBatteryCharge(share, m)
 				if written {
 					site.log.DEBUG.Printf("set battery %s power: %.0fW", deviceTitleOrName(dev), -share)
 				}

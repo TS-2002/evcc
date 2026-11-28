@@ -402,3 +402,50 @@ func TestBatteryReservesCircuit(t *testing.T) {
 
 	ctrl.Finish()
 }
+
+// TestBatteryHeldReservesNothing guards that a battery held at its max soc reserves nothing: the circuit reserves what
+// the battery is set to, not what grid charging asks for
+func TestBatteryHeldReservesNothing(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	m := api.NewMockMeter(ctrl)
+	c, err := circuit.New(util.NewLogger("foo"), "foo", 0, 10000, m, 0)
+	assert.NoError(t, err)
+
+	// 2 kW house, battery idle
+	m.EXPECT().CurrentPower().Return(2000.0, nil)
+	assert.NoError(t, c.Update(nil))
+
+	batCon := batteryControllerMock(ctrl)
+	var bat api.Meter = &struct {
+		api.Meter
+		api.BatteryController
+		api.BatteryPowerController
+		api.BatteryPowerLimiter
+		api.BatterySocLimiter
+	}{
+		BatteryController:      batCon,
+		BatteryPowerController: api.NewMockBatteryPowerController(ctrl),
+		BatteryPowerLimiter:    &mockBatteryPowerLimiter{charge: 5000, discharge: 3000},
+		BatterySocLimiter:      api.NewMockBatterySocLimiter(ctrl),
+	}
+
+	// soc 95 % above max soc 90 %: held, no setpoint
+	batCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+		circuit:       c,
+		metersValid:   true,
+		siteState:     siteState{battery: types.BatteryState{Devices: []types.Measurement{batteryMeasurement(95, 10, 90)}}},
+	}
+
+	site.updateBatteryMode(true, false, api.Rate{})
+
+	// car is offered the full headroom
+	assert.Equal(t, 8000.0, c.ValidatePower(0, 11000))
+
+	ctrl.Finish()
+}

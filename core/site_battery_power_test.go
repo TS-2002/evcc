@@ -538,3 +538,36 @@ type phasePowers float64
 func (p phasePowers) Powers() (float64, float64, float64, error) {
 	return float64(p), float64(p), float64(p), nil
 }
+
+// TestBatteryUnsignedCurrentsNoDischarge guards against a feedback loop: a circuit meter without phase powers reads
+// an export as consumption, the battery must not be asked to discharge into it
+func TestBatteryUnsignedCurrentsNoDischarge(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	type combined struct {
+		*api.MockMeter
+		*api.MockPhaseCurrents
+	}
+	pc := api.NewMockPhaseCurrents(ctrl)
+	m := combined{api.NewMockMeter(ctrl), pc}
+
+	c, err := circuit.New(util.NewLogger("foo"), "foo", 16, 0, m, 0)
+	assert.NoError(t, err)
+
+	m.MockMeter.EXPECT().CurrentPower().Return(-12000.0, nil)
+	pc.EXPECT().Currents().Return(18.0, 18.0, 18.0, nil)
+	assert.NoError(t, c.Update(nil))
+
+	bat, _, _ := powerBattery(ctrl)
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		circuit:       c,
+	}
+
+	_, hi, ok := site.batteryChargeBounds(5000, 3000)
+	assert.True(t, ok)
+	assert.GreaterOrEqual(t, hi, 0.0)
+
+	ctrl.Finish()
+}

@@ -37,6 +37,7 @@ type Circuit struct {
 
 	current       float64
 	exportCurrent float64 // largest phase current fed into the grid, positive
+	signedCurrent bool    // phase currents carry their direction this cycle
 	power         float64
 
 	reservedCurrent float64 // granted in this cycle, not measured yet
@@ -322,13 +323,17 @@ func (c *Circuit) updateMeters() error {
 
 		var p1, p2, p3 float64
 		var powersErr error
+		signed := false
 		if phaseMeter, ok := api.Cap[api.PhasePowers](c.meter); ok {
 			// phases needed for signed currents, unsigned currents overestimate load which is safe
 			if p1, p2, p3, powersErr = phaseMeter.Powers(); powersErr != nil {
 				p1, p2, p3 = 0, 0, 0
 				powersErr = fmt.Errorf("circuit powers: %w", powersErr)
+			} else {
+				signed = true
 			}
 		}
+		c.signedCurrent = signed
 
 		s1, s2, s3 := util.SignFromPower(i1, p1), util.SignFromPower(i2, p2), util.SignFromPower(i3, p3)
 		c.current = max(s1, s2, s3)
@@ -487,13 +492,16 @@ func (c *Circuit) ValidateSignedPower(old, new float64) float64 {
 // ValidateSignedCurrent validates the signed phase current request of a participant that consumes (positive) or
 // feeds (negative). A fuse knows no direction: consumption is capped to the current headroom and lowered below zero
 // when the circuit is over its limit, feeding is capped to the headroom of the phase that feeds most; the import
-// side wins if both conflict. A meterless circuit measures no feeding, it neither asks for nor caps it. A blind
-// circuit allows no increase.
+// side wins if both conflict. A meterless circuit, or a meter without phase powers to sign its currents, measures
+// no feeding: it neither asks for nor caps it, export is protected by the power limits only. A blind circuit
+// allows no increase.
 func (c *Circuit) ValidateSignedCurrent(old, new float64) float64 {
 	if c.Blind() {
 		new = min(old, new)
 	} else if maxCurrent := c.GetMaxCurrent(); maxCurrent != 0 {
-		metered := c.HasMeter()
+		// unsigned phase currents read feeding as consumption: lowering charging is safe, asking for discharging
+		// would amplify an export, and the export side cannot be checked
+		metered := c.HasMeter() && c.signedCurrent
 
 		if metered {
 			// export current after the change: exportCurrent + old - new

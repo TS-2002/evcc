@@ -387,3 +387,27 @@ func TestCircuitValidateSignedCurrentExport(t *testing.T) {
 type fixedPowers struct{ p float64 }
 
 func (f fixedPowers) Powers() (float64, float64, float64, error) { return f.p, f.p, f.p, nil }
+
+// TestCircuitValidateSignedCurrentUnsigned guards that unsigned phase currents never ask for discharging: an export
+// read as consumption must not be amplified by the battery
+func TestCircuitValidateSignedCurrentUnsigned(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	type combined struct {
+		*api.MockMeter
+		*api.MockPhaseCurrents
+	}
+	m := combined{api.NewMockMeter(ctrl), api.NewMockPhaseCurrents(ctrl)}
+
+	c, err := New(util.NewLogger("foo"), "foo", 16, 0, m, 0)
+	require.NoError(t, err)
+
+	// 12 kW export with 18 A per phase, currents without sign
+	m.MockMeter.EXPECT().CurrentPower().Return(-12000.0, nil)
+	m.MockPhaseCurrents.EXPECT().Currents().Return(18.0, 18.0, 18.0, nil)
+	require.NoError(t, c.Update(nil))
+
+	// idle battery: neither asked to discharge nor capped while discharging
+	assert.Equal(t, 0.0, c.ValidateSignedCurrent(0, 5))
+	assert.Equal(t, -7.0, c.ValidateSignedCurrent(0, -7))
+}

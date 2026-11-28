@@ -47,14 +47,15 @@ func (site *Site) powerBatteries() (names []string, charge, discharge float64) {
 }
 
 // importBudget returns the grid import power allowed for the rest of the slot so that the slot average
-// stays at the limit, never above the limit (evcc-io/evcc#35251). Energy is the slot's import in kWh.
+// stays at the limit, never above the limit and never below zero (evcc-io/evcc#35251). Energy is the slot's
+// import in kWh. The slot energy counts import only, an exhausted slot asks for zero import, not for export.
 func importBudget(limit, energy float64, elapsed time.Duration) float64 {
 	// floor the time left, the battery needs it to follow
 	remaining := max(tariff.SlotDuration-elapsed, gridImportLag)
 	budget := (limit*tariff.SlotDuration.Hours() - energy*1e3) / remaining.Hours()
 
-	// the budget only lowers the limit
-	return min(limit, budget)
+	// the budget only lowers the limit, export does not pay back import
+	return min(limit, max(budget, 0))
 }
 
 // gridImportBudget returns the grid import allowed now by the grid import limit, false without limit

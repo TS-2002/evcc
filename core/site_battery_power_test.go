@@ -160,7 +160,7 @@ func TestImportBudget(t *testing.T) {
 	}{
 		{"never above the limit", 0, 5 * time.Minute, 5000},
 		{"over-imported slot pays back", 0.5, 5 * time.Minute, 4500},
-		{"exhausted slot asks for export", 1.3, 14*time.Minute + 59*time.Second, -3000},
+		{"exhausted slot asks for zero import, not for export", 1.3, 14*time.Minute + 59*time.Second, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.InDelta(t, tc.expect, importBudget(5000, tc.energy, tc.elapsed), 1e-6)

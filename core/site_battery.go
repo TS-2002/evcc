@@ -62,9 +62,8 @@ func (site *Site) fromTo(requested, m api.BatteryMode) bool {
 	return requested == m || requested == api.BatteryUnknown && site.batteryMode == m
 }
 
-// updateBatteryMode applies the required battery mode and reports whether load managed grid charging started
-func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive bool, rate api.Rate) bool {
-	previous := site.batteryMode
+// updateBatteryMode applies the required battery mode
+func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive bool, rate api.Rate) {
 	batteryMode := site.requiredBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
 
 	// grid charging no longer requested, forget the last load management stop
@@ -113,6 +112,9 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 					target = externalChargeTarget(*ext, limit, charge, discharge)
 				}
 
+				// the circuit and its parents cap the charge increase and reserve it for this cycle
+				target = site.reserveBatteryCharge(target)
+
 				site.batteryPowerTarget = &target
 			} else {
 				site.log.DEBUG.Println("battery mode: no valid measurement for grid charging, releasing to normal")
@@ -134,8 +136,40 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 			site.log.ERROR.Println("battery mode:", err)
 		}
 	}
+}
 
-	return site.circuit != nil && previous != api.BatteryCharge && site.batteryMode == api.BatteryCharge
+// reserveBatteryCharge caps the charge increase of the power controlled batteries by the circuit and its parents
+// and reserves it, so loadpoints regulated later in the cycle are offered only the rest. A metered circuit already
+// measures the present charging, a meterless one sums loadpoints only and needs the whole charge power reserved.
+func (site *Site) reserveBatteryCharge(target float64) float64 {
+	c := site.circuit
+	if c == nil || target <= 0 {
+		return target
+	}
+
+	var old float64
+	if c.HasMeter() {
+		old = max(0, -site.state().battery.Power)
+	}
+
+	if target <= old {
+		return target
+	}
+
+	granted := c.ValidatePower(old, target)
+
+	// shortcut: three-phase battery, as in the start gate of #34401
+	if current := grid.PowerToCurrent(granted, 3); current > 0 {
+		if available := c.ValidateCurrent(grid.PowerToCurrent(old, 3), current); available < current {
+			granted = min(granted, grid.CurrentToPower(available, 3))
+		}
+	}
+
+	if increase := granted - old; increase > 0 {
+		c.Reserve(increase, grid.PowerToCurrent(increase, 3))
+	}
+
+	return granted
 }
 
 // requiredBatteryMode determines required battery mode based on grid charge/discharge and rate
@@ -291,6 +325,9 @@ func (site *Site) batteryChargeExceedsCircuit() bool {
 		site.log.DEBUG.Printf("battery mode: circuit headroom %.3gA < %.3gA, don't start charging", available, current)
 		return true
 	}
+
+	// the start is granted: loadpoints regulated later in this cycle must not be offered the same headroom
+	site.circuit.Reserve(power, current)
 
 	return false
 }

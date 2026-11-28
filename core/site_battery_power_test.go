@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/evcc-io/evcc/api"
+	"github.com/evcc-io/evcc/core/circuit"
 	"github.com/evcc-io/evcc/core/types"
 	"github.com/evcc-io/evcc/util"
 	"github.com/evcc-io/evcc/util/config"
@@ -32,12 +33,22 @@ func powerBattery(ctrl *gomock.Controller) (api.Meter, *api.MockBatteryControlle
 
 // metered root circuit with a power limit of 10 kW
 func powerCircuit(ctrl *gomock.Controller, power float64) *api.MockCircuit {
+	return powerCircuitFunc(ctrl, func() float64 { return power })
+}
+
+// metered root circuit with a power limit of 10 kW, validating and reserving like the circuit
+func powerCircuitFunc(ctrl *gomock.Controller, power func() float64) *api.MockCircuit {
 	c := api.NewMockCircuit(ctrl)
 	c.EXPECT().HasMeter().Return(true).AnyTimes()
 	c.EXPECT().EffectiveMaxPower().Return(10000.0).AnyTimes()
-	c.EXPECT().GetChargePower().Return(power).AnyTimes()
+	c.EXPECT().GetChargePower().DoAndReturn(power).AnyTimes()
 	c.EXPECT().GetMaxCurrent().Return(0.0).AnyTimes()
 	c.EXPECT().GetMaxPhaseCurrent().Return(0.0).AnyTimes()
+	c.EXPECT().ValidatePower(gomock.Any(), gomock.Any()).DoAndReturn(func(old, new float64) float64 {
+		return min(new, max(0, old+10000-power()))
+	}).AnyTimes()
+	c.EXPECT().ValidateCurrent(gomock.Any(), gomock.Any()).DoAndReturn(func(_, new float64) float64 { return new }).AnyTimes()
+	c.EXPECT().Reserve(gomock.Any(), gomock.Any()).AnyTimes()
 	return c
 }
 
@@ -109,12 +120,7 @@ func TestBatteryGridChargePowerWrites(t *testing.T) {
 	batCon.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1)
 
 	circuitPower := 8000.0
-	c := api.NewMockCircuit(ctrl)
-	c.EXPECT().HasMeter().Return(true).AnyTimes()
-	c.EXPECT().EffectiveMaxPower().Return(10000.0).AnyTimes()
-	c.EXPECT().GetChargePower().DoAndReturn(func() float64 { return circuitPower }).AnyTimes()
-	c.EXPECT().GetMaxCurrent().Return(0.0).AnyTimes()
-	c.EXPECT().GetMaxPhaseCurrent().Return(0.0).AnyTimes()
+	c := powerCircuitFunc(ctrl, func() float64 { return circuitPower })
 
 	site := &Site{
 		log:           util.NewLogger("foo"),
@@ -204,12 +210,7 @@ func TestBatteryGridChargePowerRiseSlow(t *testing.T) {
 	batCon.EXPECT().SetBatteryMode(api.BatteryNormal)
 
 	circuitPower := 8000.0 // headroom 5000 with the battery's 3 kW
-	c := api.NewMockCircuit(ctrl)
-	c.EXPECT().HasMeter().Return(true).AnyTimes()
-	c.EXPECT().EffectiveMaxPower().Return(10000.0).AnyTimes()
-	c.EXPECT().GetChargePower().DoAndReturn(func() float64 { return circuitPower }).AnyTimes()
-	c.EXPECT().GetMaxCurrent().Return(0.0).AnyTimes()
-	c.EXPECT().GetMaxPhaseCurrent().Return(0.0).AnyTimes()
+	c := powerCircuitFunc(ctrl, func() float64 { return circuitPower })
 
 	site := &Site{
 		log:           util.NewLogger("foo"),
@@ -367,4 +368,37 @@ func TestBatteryExternalPowerWatchdog(t *testing.T) {
 	expire()
 	assert.True(t, site.batteryModeWatchdogExpired())
 	assert.Nil(t, site.GetBatteryPowerExternal())
+}
+
+// TestBatteryReservesCircuit guards that a power controlled battery reserves its charge increase in the circuit,
+// so a loadpoint regulated later in the same cycle is offered only the rest (andig's example in evcc-io/evcc#34401)
+func TestBatteryReservesCircuit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	m := api.NewMockMeter(ctrl)
+	c, err := circuit.New(util.NewLogger("foo"), "foo", 0, 10000, m, 0)
+	assert.NoError(t, err)
+
+	// 2 kW house, battery idle
+	m.EXPECT().CurrentPower().Return(2000.0, nil)
+	assert.NoError(t, c.Update(nil))
+
+	bat, batCon, batPow := powerBattery(ctrl)
+	batCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	batPow.EXPECT().SetBatteryPower(-5000.0)
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+		circuit:       c,
+		metersValid:   true,
+	}
+
+	site.updateBatteryMode(true, false, api.Rate{})
+
+	// car regulated after the battery in the same cycle
+	assert.Equal(t, 3000.0, c.ValidatePower(0, 11000))
+
+	ctrl.Finish()
 }

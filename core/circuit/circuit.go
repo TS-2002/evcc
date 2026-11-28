@@ -37,6 +37,9 @@ type Circuit struct {
 	current float64
 	power   float64
 
+	reservedCurrent float64 // granted in this cycle, not measured yet
+	reservedPower   float64
+
 	hems api.HEMS // only set on the root circuit, supplies the HEMS consumption cap
 
 	currentUpdated time.Time
@@ -321,6 +324,11 @@ func (c *Circuit) Update(loadpoints []api.CircuitLoad) (err error) {
 	maxPower := c.GetMaxPower()
 	maxCurrent := c.GetMaxCurrent()
 
+	// a new cycle measures what was reserved in the last one
+	c.mu.Lock()
+	c.reservedPower, c.reservedCurrent = 0, 0
+	c.mu.Unlock()
+
 	defer func() {
 		if maxPower != 0 && c.power > maxPower {
 			c.log.WARN.Printf("over power detected: %.0fW > %.0fW", c.power, maxPower)
@@ -368,11 +376,30 @@ func (c *Circuit) GetMaxPhaseCurrent() float64 {
 	return c.current
 }
 
+// Reserve records power and current granted in this cycle that the measurement does not show yet
+func (c *Circuit) Reserve(power, current float64) {
+	c.mu.Lock()
+	c.reservedPower += max(0, power)
+	c.reservedCurrent += max(0, current)
+	c.mu.Unlock()
+
+	if c.parent != nil {
+		c.parent.Reserve(power, current)
+	}
+}
+
+func (c *Circuit) reserved() (power, current float64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.reservedPower, c.reservedCurrent
+}
+
 // ValidatePower validates power request
 func (c *Circuit) ValidatePower(old, new float64) float64 {
 	if maxPower := c.EffectiveMaxPower(); maxPower != 0 {
+		reservedPower, _ := c.reserved()
 		delta := max(0, new-old)
-		potential := maxPower - c.power
+		potential := maxPower - c.power - reservedPower
 
 		if delta > potential {
 			capped := min(new, max(0, old+potential))
@@ -393,8 +420,9 @@ func (c *Circuit) ValidatePower(old, new float64) float64 {
 // ValidateCurrent validates current request
 func (c *Circuit) ValidateCurrent(old, new float64) float64 {
 	if maxCurrent := c.GetMaxCurrent(); maxCurrent != 0 {
+		_, reservedCurrent := c.reserved()
 		delta := max(0, new-old)
-		potential := maxCurrent - c.current
+		potential := maxCurrent - c.current - reservedCurrent
 
 		if delta > potential {
 			capped := min(new, max(0, old+potential))

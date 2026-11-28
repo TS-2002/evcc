@@ -1112,6 +1112,18 @@ func (mr *MockCircuitMockRecorder) RegisterChild(child any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RegisterChild", reflect.TypeOf((*MockCircuit)(nil).RegisterChild), child)
 }
 
+// Reserve mocks base method.
+func (m *MockCircuit) Reserve(power, current float64) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Reserve", power, current)
+}
+
+// Reserve indicates an expected call of Reserve.
+func (mr *MockCircuitMockRecorder) Reserve(power, current any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Reserve", reflect.TypeOf((*MockCircuit)(nil).Reserve), power, current)
+}
+
 // SetHEMS mocks base method.
 func (m *MockCircuit) SetHEMS(arg0 HEMS) {
 	m.ctrl.T.Helper()

@@ -9,6 +9,7 @@ import (
 	"github.com/evcc-io/evcc/core/types"
 	"github.com/evcc-io/evcc/util"
 	"github.com/evcc-io/evcc/util/config"
+	"github.com/evcc-io/evcc/util/grid"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 )
@@ -668,10 +669,15 @@ func TestBatteryGridChargeCircuit(t *testing.T) {
 				batCon.EXPECT().SetBatteryMode(tc.expect).Times(1)
 			}
 
-			started := site.updateBatteryMode(true, false, api.Rate{})
+			// a granted start reserves its power, loadpoints regulated later in the cycle see the rest
+			if tc.mode != api.BatteryCharge && tc.expect == api.BatteryCharge && max(tc.chargeLimit, tc.stopPower) > 0 {
+				power := max(tc.chargeLimit, tc.stopPower)
+				circuit.EXPECT().Reserve(power, grid.PowerToCurrent(power, 3)).Times(1)
+			}
+
+			site.updateBatteryMode(true, false, api.Rate{})
 
 			assert.Equal(t, tc.expect, site.GetBatteryMode())
-			assert.Equal(t, tc.mode != api.BatteryCharge && tc.expect == api.BatteryCharge, started, "charging started")
 			if tc.mode == api.BatteryCharge && tc.expect == api.BatteryNormal {
 				assert.Equal(t, 4000.0, site.batteryChargeStopPower, "stop power")
 			}

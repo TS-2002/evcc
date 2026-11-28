@@ -616,3 +616,43 @@ func TestBatteryReservesOnRaiseOnly(t *testing.T) {
 
 	ctrl.Finish()
 }
+
+// TestBatteryReservesStepOnly guards that a raise of a battery that does not follow reserves the step only, not
+// the whole gap to the measurement again: 4000 → 4100 W costs the car at most 100 W for one cycle
+func TestBatteryReservesStepOnly(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	m := api.NewMockMeter(ctrl)
+	c, err := circuit.New(util.NewLogger("foo"), "foo", 0, 10000, m, 0)
+	assert.NoError(t, err)
+
+	// house 2 kW, the battery does not follow and stays idle
+	m.EXPECT().CurrentPower().Return(2000.0, nil).AnyTimes()
+
+	bat, batCon, batPow := powerBattery(ctrl)
+	batCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	batPow.EXPECT().SetBatteryPower(gomock.Any()).AnyTimes()
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+		circuit:       c,
+		metersValid:   true,
+	}
+
+	setpoint := -4000.0
+	assert.NoError(t, site.SetBatteryPowerExternal(&setpoint))
+	assert.NoError(t, c.Update(nil))
+	site.updateBatteryMode(false, false, api.Rate{})
+
+	// raise by 100 W
+	setpoint = -4100.0
+	assert.NoError(t, site.SetBatteryPowerExternal(&setpoint))
+	assert.NoError(t, c.Update(nil))
+	site.updateBatteryMode(false, false, api.Rate{})
+
+	assert.Equal(t, 7900.0, c.ValidatePower(0, 11000))
+
+	ctrl.Finish()
+}

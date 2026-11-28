@@ -150,13 +150,13 @@ func (site *Site) batteryChargeMeasured(power float64) float64 {
 // regulated later in the cycle are offered only the rest. Reserved is what the battery is set to over what it is
 // measured to take, not what was requested: a battery held at its soc bound reserves nothing, and a battery that
 // does not follow its setpoint reserves only in the cycle the setpoint rises.
-func (site *Site) reserveBatteryCharge(share float64, m types.Measurement) {
+func (site *Site) reserveBatteryCharge(share, step float64, m types.Measurement) {
 	if site.circuit == nil {
 		return
 	}
 
 	// shortcut: three-phase battery, as in the start gate of #34401
-	if increase := share - site.batteryChargeMeasured(m.Power); increase > 0 {
+	if increase := min(share-site.batteryChargeMeasured(m.Power), step); increase > 0 {
 		site.circuit.Reserve(increase, grid.PowerToCurrent(increase, 3))
 	}
 }
@@ -485,7 +485,14 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 					if i < len(devices) {
 						m = devices[i]
 					}
-					site.reserveBatteryCharge(share, m)
+
+					// a raise reserves its step only, entering power control the whole charge not measured yet
+					step := share
+					if hasPrevious {
+						step = share + previous.power
+					}
+
+					site.reserveBatteryCharge(share, step, m)
 				}
 
 				if written {

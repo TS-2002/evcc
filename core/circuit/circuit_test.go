@@ -7,6 +7,7 @@ import (
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/util"
+	"github.com/evcc-io/evcc/util/grid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -354,3 +355,35 @@ type fakeLoad struct {
 func (l fakeLoad) GetCircuit() api.Circuit     { return l.circuit }
 func (l fakeLoad) GetChargePower() float64     { return l.power }
 func (l fakeLoad) GetMaxPhaseCurrent() float64 { return 0 }
+
+// TestCircuitValidateSignedCurrentExport guards that a fuse is protected in both directions: 16 A fuse, PV feeds
+// 8 kW (about 11.6 A per phase), a battery discharge request of 5 kW is capped to the remaining 4.4 A per phase
+func TestCircuitValidateSignedCurrentExport(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	type combined struct {
+		*api.MockMeter
+		*api.MockPhaseCurrents
+		fixedPowers
+	}
+	m := combined{api.NewMockMeter(ctrl), api.NewMockPhaseCurrents(ctrl), fixedPowers{-8000.0 / 3}}
+
+	c, err := New(util.NewLogger("foo"), "foo", 16, 0, m, 0)
+	require.NoError(t, err)
+
+	i := grid.PowerToCurrent(8000, 3)
+	m.MockMeter.EXPECT().CurrentPower().Return(-8000.0, nil)
+	m.MockPhaseCurrents.EXPECT().Currents().Return(i, i, i, nil)
+	require.NoError(t, c.Update(nil))
+
+	// discharging 5 kW would feed about 7.2 A more on each phase
+	assert.InDelta(t, -(16 - i), c.ValidateSignedCurrent(0, -grid.PowerToCurrent(5000, 3)), 1e-9)
+
+	// charging is not limited by the export side
+	assert.Equal(t, 10.0, c.ValidateSignedCurrent(0, 10))
+}
+
+// fixedPowers reports the same power on each phase
+type fixedPowers struct{ p float64 }
+
+func (f fixedPowers) Powers() (float64, float64, float64, error) { return f.p, f.p, f.p, nil }

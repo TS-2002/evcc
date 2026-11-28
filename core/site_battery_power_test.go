@@ -10,6 +10,7 @@ import (
 	"github.com/evcc-io/evcc/core/types"
 	"github.com/evcc-io/evcc/util"
 	"github.com/evcc-io/evcc/util/config"
+	"github.com/evcc-io/evcc/util/grid"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 )
@@ -486,4 +487,54 @@ func TestBatteryExternalDischargeExportLimit(t *testing.T) {
 	site.updateBatteryMode(false, false, api.Rate{})
 
 	ctrl.Finish()
+}
+
+// TestBatteryExternalDischargeFuseExport guards that the fuse is protected while feeding: 16 A fuse, PV feeds 8 kW,
+// a 5 kW discharge setpoint is capped to the phase current left (about 3 kW), without an export power limit
+func TestBatteryExternalDischargeFuseExport(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	type combined struct {
+		*api.MockMeter
+		*api.MockPhaseCurrents
+		api.PhasePowers
+	}
+	pc := api.NewMockPhaseCurrents(ctrl)
+	m := combined{api.NewMockMeter(ctrl), pc, phasePowers(-9000.0 / 3)}
+
+	c, err := circuit.New(util.NewLogger("foo"), "foo", 16, 0, m, 0)
+	assert.NoError(t, err)
+
+	i := grid.PowerToCurrent(9000, 3)
+	m.MockMeter.EXPECT().CurrentPower().Return(-9000.0, nil)
+	pc.EXPECT().Currents().Return(i, i, i, nil)
+	assert.NoError(t, c.Update(nil))
+
+	bat, batCon, batPow := powerBattery(ctrl)
+	batCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	batPow.EXPECT().SetBatteryPower(gomock.Any()).DoAndReturn(func(p float64) error {
+		assert.InDelta(t, grid.CurrentToPower(16-i, 3), p, 1e-6)
+		return nil
+	})
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+		circuit:       c,
+		metersValid:   true,
+	}
+
+	discharge := 5000.0
+	assert.NoError(t, site.SetBatteryPowerExternal(&discharge))
+	site.updateBatteryMode(false, false, api.Rate{})
+
+	ctrl.Finish()
+}
+
+// phasePowers reports the same power on each phase
+type phasePowers float64
+
+func (p phasePowers) Powers() (float64, float64, float64, error) {
+	return float64(p), float64(p), float64(p), nil
 }

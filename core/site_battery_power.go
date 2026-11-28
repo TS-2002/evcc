@@ -102,9 +102,14 @@ func (site *Site) batteryChargeBounds(chargeLimit, dischargeLimit float64) (lo, 
 		hi = c.ValidateSignedPower(old, hi)
 		lo = c.ValidateSignedPower(old, lo)
 
-		// shortcut: three-phase battery, as in the start gate of #34401
-		if current := c.ValidateSignedCurrent(grid.PowerToCurrent(old, 3), grid.PowerToCurrent(hi, 3)); current < grid.PowerToCurrent(hi, 3) {
+		// shortcut: three-phase battery, as in the start gate of #34401. A fuse knows no direction, the discharge
+		// bound is checked against the phase current as well.
+		oldCurrent := grid.PowerToCurrent(old, 3)
+		if current := c.ValidateSignedCurrent(oldCurrent, grid.PowerToCurrent(hi, 3)); current < grid.PowerToCurrent(hi, 3) {
 			hi = grid.CurrentToPower(current, 3)
+		}
+		if current := c.ValidateSignedCurrent(oldCurrent, grid.PowerToCurrent(lo, 3)); current > grid.PowerToCurrent(lo, 3) {
+			lo = grid.CurrentToPower(current, 3)
 		}
 	}
 

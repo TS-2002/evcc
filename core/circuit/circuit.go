@@ -35,8 +35,9 @@ type Circuit struct {
 	getMaxCurrent  func() (float64, error) // dynamic max allowed current
 	getMaxPower    func() (float64, error) // dynamic max allowed power
 
-	current float64
-	power   float64
+	current       float64
+	exportCurrent float64 // largest phase current fed into the grid, positive
+	power         float64
 
 	reservedCurrent float64 // granted in this cycle, not measured yet
 	reservedPower   float64
@@ -329,7 +330,10 @@ func (c *Circuit) updateMeters() error {
 			}
 		}
 
-		c.current = max(util.SignFromPower(i1, p1), util.SignFromPower(i2, p2), util.SignFromPower(i3, p3))
+		s1, s2, s3 := util.SignFromPower(i1, p1), util.SignFromPower(i2, p2), util.SignFromPower(i3, p3)
+		c.current = max(s1, s2, s3)
+		// a fuse knows no direction: track the phase that feeds most
+		c.exportCurrent = max(0, -min(s1, s2, s3))
 		c.currentUpdated = time.Now()
 
 		return powersErr
@@ -481,15 +485,27 @@ func (c *Circuit) ValidateSignedPower(old, new float64) float64 {
 }
 
 // ValidateSignedCurrent validates the signed phase current request of a participant that consumes (positive) or
-// feeds (negative). Consumption is capped to the current headroom and lowered below zero when the circuit is over
-// its limit; a meterless circuit never asks for feeding. A blind circuit allows no increase.
+// feeds (negative). A fuse knows no direction: consumption is capped to the current headroom and lowered below zero
+// when the circuit is over its limit, feeding is capped to the headroom of the phase that feeds most; the import
+// side wins if both conflict. A meterless circuit measures no feeding, it neither asks for nor caps it. A blind
+// circuit allows no increase.
 func (c *Circuit) ValidateSignedCurrent(old, new float64) float64 {
 	if c.Blind() {
 		new = min(old, new)
 	} else if maxCurrent := c.GetMaxCurrent(); maxCurrent != 0 {
+		metered := c.HasMeter()
+
+		if metered {
+			// export current after the change: exportCurrent + old - new
+			if limit := old - maxCurrent + c.exportCurrent; new < limit {
+				c.log.DEBUG.Printf("validate signed current: %.3gA export + (%.3gA -> %.3gA) > %.3gA capped at %.3gA", c.exportCurrent, old, new, maxCurrent, limit)
+				new = limit
+			}
+		}
+
 		_, reservedCurrent := c.reserved()
 		limit := old + maxCurrent - c.current - reservedCurrent
-		if !c.HasMeter() {
+		if !metered {
 			limit = max(0, limit)
 		}
 

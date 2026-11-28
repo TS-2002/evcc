@@ -320,6 +320,13 @@ func TestBatteryExternalPowerRejected(t *testing.T) {
 	site.batteryMeters = []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)}
 	nan := math.NaN()
 	assert.Error(t, site.SetBatteryPowerExternal(&nan))
+
+	// mixed batteries: a battery without a power setpoint would grid charge while the setpoint discharges
+	site.batteryMeters = append(site.batteryMeters, config.NewStaticDevice(config.Named{Name: "mode"}, api.Meter(&struct {
+		api.Meter
+		api.BatteryController
+	}{BatteryController: batteryControllerMock(ctrl)})))
+	assert.ErrorIs(t, site.SetBatteryPowerExternal(&p), ErrBatteryControlNotAvailable)
 }
 
 // TestBatteryExternalPowerWatchdog guards that external control expires after a minute and that a refresh right

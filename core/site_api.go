@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -781,7 +782,7 @@ func (site *Site) GetBatteryModeExternal() api.BatteryMode {
 	return site.batteryModeExternal
 }
 
-// SetBatteryModeExternal sets the external battery mode
+// SetBatteryModeExternal sets the external battery mode, replacing an external power setpoint
 func (site *Site) SetBatteryModeExternal(mode api.BatteryMode) error {
 	site.log.DEBUG.Printf("set external battery mode: %s", mode.String())
 
@@ -792,14 +793,69 @@ func (site *Site) SetBatteryModeExternal(mode api.BatteryMode) error {
 	site.Lock()
 	defer site.Unlock()
 
+	site.setBatteryPowerExternal(nil)
+
+	return site.setBatteryModeExternal(mode)
+}
+
+// GetBatteryPowerExternal returns the external battery power setpoint in W, positive discharges, nil without one
+func (site *Site) GetBatteryPowerExternal() *float64 {
+	site.RLock()
+	defer site.RUnlock()
+	return site.batteryPowerExternal
+}
+
+// SetBatteryPowerExternal sets the external battery power setpoint in W, signed like the battery meter: positive
+// discharges, negative charges, 0 holds the battery idle. Like the external battery mode it resets after a minute
+// and has to be refreshed. Load management lowers charging to what the circuit and the import budget allow and
+// discharges further when they are exceeded. nil releases the battery to normal.
+func (site *Site) SetBatteryPowerExternal(power *float64) error {
+	if power == nil {
+		site.log.DEBUG.Println("set external battery power: none")
+		return site.SetBatteryModeExternal(api.BatteryUnknown)
+	}
+
+	site.log.DEBUG.Printf("set external battery power: %.0fW", *power)
+
+	if math.IsNaN(*power) || math.IsInf(*power, 0) {
+		return fmt.Errorf("invalid battery power: %v", *power)
+	}
+
+	if names, _, _ := site.powerBatteries(); len(names) == 0 {
+		return ErrBatteryControlNotAvailable
+	}
+
+	site.Lock()
+	defer site.Unlock()
+
+	site.setBatteryPowerExternal(power)
+
+	// power control runs in charge mode, see updateBatteryMode
+	return site.setBatteryModeExternal(api.BatteryCharge)
+}
+
+// setBatteryPowerExternal sets the external battery power setpoint, the site must be locked
+func (site *Site) setBatteryPowerExternal(power *float64) {
+	if power == nil && site.batteryPowerExternal == nil {
+		return
+	}
+
+	site.batteryPowerExternal = power
+	site.publish(keys.BatteryPowerExternal, power)
+}
+
+// setBatteryModeExternal sets the external battery mode and starts its watchdog, the site must be locked
+func (site *Site) setBatteryModeExternal(mode api.BatteryMode) error {
 	disable := mode == api.BatteryUnknown
 
 	if mode != site.batteryModeExternal {
 		site.batteryModeExternal = mode
 		site.publish(keys.BatteryModeExternal, mode)
 
-		// start watchdog if not running
-		if !disable && site.batteryModeExternalTimer.IsZero() {
+		// start watchdog if not running. Tracked explicitly: the timer stays set after expiry until normal mode
+		// is applied, a refresh in between must start a new watchdog, otherwise external control never expires.
+		if !disable && !site.batteryModeWatchdog {
+			site.batteryModeWatchdog = true
 			go func() {
 				for range time.Tick(time.Second) {
 					if site.batteryModeWatchdogExpired() {
@@ -818,15 +874,29 @@ func (site *Site) SetBatteryModeExternal(mode api.BatteryMode) error {
 	return nil
 }
 
+// batteryModeWatchdogExpired ends external battery control a minute after the last refresh and reports whether
+// the watchdog stops. Expiry and stop happen under one lock, so a refresh either lands before and is kept or
+// lands after and starts a new watchdog.
 func (site *Site) batteryModeWatchdogExpired() bool {
-	site.RLock()
-	elapsed := time.Since(site.batteryModeExternalTimer)
-	site.RUnlock()
+	site.Lock()
+	defer site.Unlock()
 
-	if elapsed > time.Minute && !site.batteryModeExternalTimer.IsZero() {
-		site.SetBatteryModeExternal(api.BatteryUnknown)
+	// external control ended otherwise
+	if site.batteryModeExternal == api.BatteryUnknown {
+		site.batteryModeWatchdog = false
 		return true
 	}
 
-	return false
+	if time.Since(site.batteryModeExternalTimer) <= time.Minute {
+		return false
+	}
+
+	site.log.DEBUG.Println("external battery control expired")
+
+	// the timer stays set, the next cycle requires normal mode to leave external control
+	site.setBatteryPowerExternal(nil)
+	_ = site.setBatteryModeExternal(api.BatteryUnknown)
+	site.batteryModeWatchdog = false
+
+	return true
 }

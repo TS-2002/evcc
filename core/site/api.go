@@ -93,6 +93,10 @@ type API interface {
 	GetGridExportLimit() float64
 	SetGridExportLimit(float64) error
 	GetGridImportLimit() float64
+	// GetBatteryPowerExternal returns the external battery power setpoint in W, positive discharges, nil without one
+	GetBatteryPowerExternal() *float64
+	// SetBatteryPowerExternal sets the external battery power setpoint in W, positive discharges, nil releases it
+	SetBatteryPowerExternal(*float64) error
 	SetGridImportLimit(float64) error
 	GetProfilePercentile() *float64
 	SetProfilePercentile(*float64) error

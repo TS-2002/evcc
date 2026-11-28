@@ -78,7 +78,8 @@ const (
 	BatteryMode = "batteryMode"
 
 	// external battery control
-	BatteryModeExternal = "batteryModeExternal"
+	BatteryModeExternal  = "batteryModeExternal"
+	BatteryPowerExternal = "batteryPowerExternal"
 
 	// smart charging
 	SmartCostAvailable           = "smartCostAvailable"           // smart cost available

@@ -149,3 +149,11 @@ func (site *Site) writeBatteryPower(name string, bpc api.BatteryPowerController,
 	site.batteryPowerWritten[name] = batteryPowerSetpoint{power: power, at: now}
 	return true, nil
 }
+
+// externalChargeTarget returns the signed charge power (positive charges) for an external setpoint (positive
+// discharges): the setpoint within the battery's power limits, never charging more than the load managed limit
+// allows and discharging further when the limit requires it
+func externalChargeTarget(setpoint, limit, chargeLimit, dischargeLimit float64) float64 {
+	requested := min(max(-setpoint, -dischargeLimit), chargeLimit)
+	return min(requested, limit)
+}

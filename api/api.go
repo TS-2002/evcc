@@ -91,8 +91,8 @@ type BatteryController interface {
 
 // BatteryPowerController optionally sets the home battery AC power in W.
 // The sign follows the battery meter: positive discharges, negative charges, 0 holds the battery idle.
-// The device keeps the setpoint only for a limited time and must be refreshed every cycle;
-// SetBatteryMode(BatteryNormal) hands control back to the device.
+// The device keeps the setpoint only for a limited time; evcc writes it on change and refreshes it
+// within that time. SetBatteryMode(BatteryNormal) hands control back to the device.
 type BatteryPowerController interface {
 	SetBatteryPower(power float64) error
 }

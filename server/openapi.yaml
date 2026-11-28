@@ -277,6 +277,28 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/BatteryModeResult"
+  /batterypower:
+    delete:
+      operationId: disableExternalBatteryPower
+      summary: Disable external battery power
+      description: Releases the battery to normal, default evcc control behavior is restored
+      tags:
+        - battery
+      responses:
+        "200":
+          $ref: "#/components/responses/NumberResult"
+  /batterypower/{power}:
+    post:
+      operationId: setExternalBatteryPower
+      summary: Set external battery power
+      description: "Sets the power of all batteries with a power setpoint in W, signed like the battery meter: positive discharges, negative charges, 0 holds the battery idle. Load management lowers charging to what the circuit and the grid import limit allow and discharges further when they are exceeded. Discharging is not limited by load management and can feed the grid. Sites with batteries without a power setpoint are not supported. Overrules the external battery mode. Resets after 60s, the external system has to call this endpoint regularly."
+      tags:
+        - battery
+      parameters:
+        - $ref: "#/components/parameters/signedPower"
+      responses:
+        "200":
+          $ref: "#/components/responses/NumberResult"
   /buffersoc/{soc}:
     post:
       operationId: setBufferSoc
@@ -2390,6 +2412,14 @@ components:
       required: true
       schema:
         $ref: "#/components/schemas/Power"
+    signedPower:
+      name: power
+      description: Power in W, positive discharges, negative charges
+      in: path
+      required: true
+      schema:
+        type: number
+        format: float
     energy:
       name: energy
       description: Energy in kWh

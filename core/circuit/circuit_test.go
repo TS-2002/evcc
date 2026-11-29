@@ -411,3 +411,146 @@ func TestCircuitValidateSignedCurrentUnsigned(t *testing.T) {
 	assert.Equal(t, 0.0, c.ValidateSignedCurrent(0, 5))
 	assert.Equal(t, -7.0, c.ValidateSignedCurrent(0, -7))
 }
+
+// limit is a fixed consumption limiter, nil = no statement
+type limit struct{ v *float64 }
+
+func (l limit) MaxConsumptionPower() *float64 { return l.v }
+
+func limitOf(v float64) limit { return limit{&v} }
+
+// meteredRoot returns a root circuit measuring power, with phase currents when current is set
+func meteredRoot(t *testing.T, ctrl *gomock.Controller, maxCurrent, maxPower, power, current float64) *Circuit {
+	t.Helper()
+
+	m := api.NewMockMeter(ctrl)
+	m.EXPECT().CurrentPower().Return(power, nil).AnyTimes()
+
+	var meter api.Meter = m
+	if maxCurrent > 0 {
+		pc := api.NewMockPhaseCurrents(ctrl)
+		pc.EXPECT().Currents().Return(current, current, current, nil).AnyTimes()
+		meter = &struct {
+			api.Meter
+			api.PhaseCurrents
+		}{m, pc}
+	}
+
+	c, err := New(util.NewLogger("foo"), "root", maxCurrent, maxPower, meter, 0)
+	require.NoError(t, err)
+	require.NoError(t, c.Update(nil))
+	return c
+}
+
+// TestCircuitImportLimiter guards that the grid import limit lowers planning and load management and that its slot
+// budget lowers load management only, like evcc-io/evcc#35251
+func TestCircuitImportLimiter(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		maxPower        float64
+		hems            *float64
+		target, budget  limit
+		effective, load float64
+	}{
+		{"none", 50000, nil, limit{}, limit{}, 50000, 50000},
+		{"target below max power", 50000, nil, limitOf(45000), limit{}, 45000, 45000},
+		{"target above max power", 50000, nil, limitOf(60000), limit{}, 50000, 50000},
+		{"budget lowers load management only", 50000, nil, limitOf(45000), limitOf(30000), 45000, 30000},
+		{"exhausted budget is 1 W, never no limit", 50000, nil, limitOf(45000), limitOf(1), 45000, 1},
+		{"0 means no limit", 50000, nil, limitOf(0), limitOf(0), 50000, 50000},
+		{"hems lower than target", 50000, new(40000.0), limitOf(45000), limit{}, 40000, 40000},
+		{"target without max power", 0, nil, limitOf(45000), limitOf(30000), 45000, 30000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+
+			c, err := New(util.NewLogger("foo"), "root", 0, tc.maxPower, nil, 0)
+			require.NoError(t, err)
+
+			if tc.hems != nil {
+				hems := api.NewMockHEMS(ctrl)
+				hems.EXPECT().MaxConsumptionPower().Return(tc.hems).AnyTimes()
+				c.SetHEMS(hems)
+			}
+			c.SetImportLimiter(tc.target, tc.budget)
+
+			assert.Equal(t, tc.effective, c.EffectiveMaxPower())
+			assert.Equal(t, tc.load, c.ImportLimit())
+		})
+	}
+}
+
+// TestCircuitImportBudgetSigned guards W1: the battery's signed validation reads the slot budget, an overdrawn slot
+// lowers its charging to the budget
+func TestCircuitImportBudgetSigned(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	// 50 kW fuse, G 45 kW, slot overdrawn: 20 kW left as budget, 15 kW measured incl. the battery's 5 kW charging
+	c := meteredRoot(t, ctrl, 0, 50000, 15000, 0)
+	c.SetImportLimiter(limitOf(45000), limitOf(20000))
+
+	assert.Equal(t, 10000.0, c.ValidateSignedPower(5000, 20000), "battery charges up to the budget")
+	assert.Equal(t, 5000.0, c.ValidatePower(0, 20000), "loadpoint gets the rest of the budget")
+}
+
+// TestCircuitDischargeNeverRelievesFuse guards T4/U2: a discharging battery relieves the import limit, loadpoints
+// are never offered headroom over the fuse
+func TestCircuitDischargeNeverRelievesFuse(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		target    float64 // grid import limit, 0 = none
+		measured  float64
+		discharge float64
+		old, new  float64
+		expect    float64
+	}{
+		// 50 kW fuse, G 45, house 20, car 20, battery discharges 10 (measured 30): at most min(45 - 30, 50 - 40) = 10 more
+		{"car gets at most 10 kW more", 45000, 30000, 10000, 20000, 40000, 30000},
+		// 50 kW fuse, G 45, car 40, house 20, battery discharges 15 (measured 45): lowered to 50 - (45 + 15) = -10 => 30
+		{"car lowered to 30 kW", 45000, 45000, 15000, 40000, 40000, 30000},
+		{"without discharge the fuse is the limit", 0, 30000, 0, 20000, 40000, 40000},
+		{"without import limit the fuse still counts the discharge", 0, 30000, 10000, 20000, 40000, 30000},
+		{"discharge relieves the import limit below the fuse", 30000, 20000, 5000, 0, 20000, 10000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+
+			c := meteredRoot(t, ctrl, 0, 50000, tc.measured, 0)
+			if tc.target > 0 {
+				c.SetImportLimiter(limitOf(tc.target), limit{})
+			}
+			c.SetBatteryDischarge(tc.discharge, 0)
+
+			assert.Equal(t, tc.expect, c.ValidatePower(tc.old, tc.new))
+		})
+	}
+}
+
+// TestCircuitDischargeNeverRelievesFuseCurrent guards V1: the fuse is a current, the batteries' discharge current
+// never makes headroom for loadpoints
+func TestCircuitDischargeNeverRelievesFuseCurrent(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	// 63 A fuse, 40 A measured, the battery discharges 20 A: at most 63 - 60 = 3 A more
+	c := meteredRoot(t, ctrl, 63, 0, 0, 40)
+	c.SetBatteryDischarge(0, 20)
+	assert.Equal(t, 19.0, c.ValidateCurrent(16, 32))
+
+	// the next cycle records the discharge anew
+	require.NoError(t, c.Update(nil))
+	assert.Equal(t, 32.0, c.ValidateCurrent(16, 32))
+}
+
+// TestCircuitDischargeParent guards that parents record the discharge of a battery in a sub circuit
+func TestCircuitDischargeParent(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	root := meteredRoot(t, ctrl, 0, 50000, 30000, 0)
+
+	sub, err := New(util.NewLogger("foo"), "sub", 0, 0, nil, 0)
+	require.NoError(t, err)
+	require.NoError(t, sub.setParent(root))
+
+	sub.SetBatteryDischarge(10000, 0)
+	assert.Equal(t, 30000.0, sub.ValidatePower(20000, 40000))
+}

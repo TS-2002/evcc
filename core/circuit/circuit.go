@@ -43,7 +43,12 @@ type Circuit struct {
 	reservedCurrent float64 // granted in this cycle, not measured yet
 	reservedPower   float64
 
-	hems api.HEMS // only set on the root circuit, supplies the HEMS consumption cap
+	dischargePower   float64 // measured discharge of power controlled batteries in this cycle, relieves no fuse
+	dischargeCurrent float64
+
+	hems         api.HEMS               // only set on the root circuit, supplies the HEMS consumption cap
+	importTarget api.ConsumptionLimiter // only set on the root circuit, the grid import limit
+	importBudget api.ConsumptionLimiter // only set on the root circuit, the slot budget of the grid import limit
 
 	currentUpdated time.Time
 	powerUpdated   time.Time
@@ -189,6 +194,13 @@ func (c *Circuit) SetHEMS(hems api.HEMS) {
 	c.hems = hems
 }
 
+// SetImportLimiter attaches the grid import limit and its slot budget. Valid on root circuit only.
+func (c *Circuit) SetImportLimiter(target, budget api.ConsumptionLimiter) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.importTarget, c.importBudget = target, budget
+}
+
 // HasMeter returns the max power setting
 func (c *Circuit) HasMeter() bool {
 	c.mu.RLock()
@@ -211,26 +223,52 @@ func (c *Circuit) GetMaxPower() float64 {
 	return c.maxPower
 }
 
-// EffectiveMaxPower returns the configured max power clamped by the HEMS
-// consumption limit. Only the root circuit applies the HEMS clamp; non-root
-// callers walk up the parent chain via ValidatePower.
+// consumptionLimit returns the active limit of a limiter, false without statement or limit
+func consumptionLimit(l api.ConsumptionLimiter) (float64, bool) {
+	if l == nil {
+		return 0, false
+	}
+	if v := l.MaxConsumptionPower(); v != nil && *v > 0 {
+		return *v, true
+	}
+	return 0, false
+}
+
+// lowerLimit lowers a power limit (0 = none) by an active limiter
+func lowerLimit(limit float64, l api.ConsumptionLimiter) float64 {
+	v, ok := consumptionLimit(l)
+	if !ok {
+		return limit
+	}
+	// unconfigured limit means unlimited, so the limiter applies alone
+	if limit <= 0 {
+		return v
+	}
+	return min(limit, v)
+}
+
+func (c *Circuit) limiters() (hems, target, budget api.ConsumptionLimiter) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.hems != nil {
+		hems = c.hems
+	}
+	return hems, c.importTarget, c.importBudget
+}
+
+// EffectiveMaxPower returns the configured max power clamped by the HEMS consumption limit and the grid import
+// limit, used for planning. Only the root circuit applies them; non-root callers walk up the parent chain via
+// ValidatePower.
 func (c *Circuit) EffectiveMaxPower() float64 {
-	maxPower := c.GetMaxPower()
-	if c.hems == nil {
-		return maxPower
-	}
+	hems, target, _ := c.limiters()
+	return lowerLimit(lowerLimit(c.GetMaxPower(), hems), target)
+}
 
-	hemsLimit := c.hems.MaxConsumptionPower()
-	if hemsLimit == nil || *hemsLimit <= 0 {
-		return maxPower
-	}
-
-	// unconfigured maxPower means unlimited, so the HEMS limit applies alone
-	if maxPower <= 0 {
-		return *hemsLimit
-	}
-
-	return min(*hemsLimit, maxPower)
+// ImportLimit returns the load management limit: the effective max power, lowered further by the slot budget of
+// the grid import limit. The budget acts on load management only, so planning does not jump within the slot.
+func (c *Circuit) ImportLimit() float64 {
+	_, _, budget := c.limiters()
+	return lowerLimit(c.EffectiveMaxPower(), budget)
 }
 
 // SetMaxPower sets the max power
@@ -351,9 +389,10 @@ func (c *Circuit) Update(loadpoints []api.CircuitLoad) (err error) {
 	maxPower := c.GetMaxPower()
 	maxCurrent := c.GetMaxCurrent()
 
-	// a new cycle measures what was reserved in the last one
+	// a new cycle measures what was reserved in the last one, the battery discharge is recorded anew
 	c.mu.Lock()
 	c.reservedPower, c.reservedCurrent = 0, 0
+	c.dischargePower, c.dischargeCurrent = 0, 0
 	c.mu.Unlock()
 
 	defer func() {
@@ -421,19 +460,48 @@ func (c *Circuit) reserved() (power, current float64) {
 	return c.reservedPower, c.reservedCurrent
 }
 
-// ValidatePower validates power request
+// SetBatteryDischarge records the measured discharge of the power controlled batteries in this circuit
+func (c *Circuit) SetBatteryDischarge(power, current float64) {
+	c.mu.Lock()
+	c.dischargePower += max(0, power)
+	c.dischargeCurrent += max(0, current)
+	c.mu.Unlock()
+
+	if c.parent != nil {
+		c.parent.SetBatteryDischarge(power, current)
+	}
+}
+
+func (c *Circuit) discharge() (power, current float64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.dischargePower, c.dischargeCurrent
+}
+
+// ValidatePower validates power request. The import limit counts the measured power, the fuse (max power) counts it
+// without the batteries' discharge: a battery can stop any moment, its discharge never makes headroom over the fuse.
 func (c *Circuit) ValidatePower(old, new float64) float64 {
-	if maxPower := c.EffectiveMaxPower(); maxPower != 0 {
+	limit, maxPower := c.ImportLimit(), c.GetMaxPower()
+	discharge, _ := c.discharge()
+
+	if limit != 0 || maxPower != 0 && discharge > 0 {
 		reservedPower, _ := c.reserved()
 		delta := max(0, new-old)
-		potential := maxPower - c.power - reservedPower
+
+		potential := math.MaxFloat64
+		if limit != 0 {
+			potential = limit - c.power - reservedPower
+		}
+		if maxPower != 0 && discharge > 0 {
+			potential = min(potential, maxPower-(c.power+discharge)-reservedPower)
+		}
 
 		if delta > potential {
 			capped := min(new, max(0, old+potential))
-			c.log.DEBUG.Printf("validate power: %.0fW + (%.0fW -> %.0fW) > %.0fW capped at %.0fW", c.power, old, new, maxPower, capped)
+			c.log.DEBUG.Printf("validate power: %.0fW (discharge %.0fW) + (%.0fW -> %.0fW) > %.0fW/%.0fW capped at %.0fW", c.power, discharge, old, new, limit, maxPower, capped)
 			new = capped
 		} else {
-			c.log.TRACE.Printf("validate power: %.0fW + (%.0fW -> %.0fW) <= %.0fW ok", c.power, old, new, maxPower)
+			c.log.TRACE.Printf("validate power: %.0fW (discharge %.0fW) + (%.0fW -> %.0fW) <= %.0fW/%.0fW ok", c.power, discharge, old, new, limit, maxPower)
 		}
 	}
 
@@ -468,7 +536,7 @@ func (c *Circuit) ValidateSignedPower(old, new float64) float64 {
 			}
 		}
 
-		if maxPower := c.EffectiveMaxPower(); maxPower != 0 {
+		if maxPower := c.ImportLimit(); maxPower != 0 {
 			reservedPower, _ := c.reserved()
 			limit := old + maxPower - c.power - reservedPower
 			if !metered {
@@ -530,16 +598,17 @@ func (c *Circuit) ValidateSignedCurrent(old, new float64) float64 {
 	return c.parent.ValidateSignedCurrent(old, new)
 }
 
-// ValidateCurrent validates current request
+// ValidateCurrent validates current request. A fuse is a current: the batteries' discharge never makes headroom.
 func (c *Circuit) ValidateCurrent(old, new float64) float64 {
 	if maxCurrent := c.GetMaxCurrent(); maxCurrent != 0 {
 		_, reservedCurrent := c.reserved()
+		_, discharge := c.discharge()
 		delta := max(0, new-old)
-		potential := maxCurrent - c.current - reservedCurrent
+		potential := maxCurrent - (c.current + discharge) - reservedCurrent
 
 		if delta > potential {
 			capped := min(new, max(0, old+potential))
-			c.log.DEBUG.Printf("validate current: %.3gA + (%.3gA -> %.3gA) > %.3gA capped at %.3gA", c.current, old, new, maxCurrent, capped)
+			c.log.DEBUG.Printf("validate current: %.3gA (discharge %.3gA) + (%.3gA -> %.3gA) > %.3gA capped at %.3gA", c.current, discharge, old, new, maxCurrent, capped)
 			new = capped
 		} else {
 			c.log.TRACE.Printf("validate current: %.3gA + (%.3gA -> %.3gA) <= %.3gA ok", c.current, old, new, maxCurrent)

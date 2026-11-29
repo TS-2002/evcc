@@ -309,6 +309,9 @@ type Circuit interface {
 	ValidatePower(old, new float64) float64
 	// Reserve records power and current granted in this cycle that the measurement does not show yet. Validate
 	// offers only the rest, Update clears the reservations. Parents reserve as well.
+	// Contract: reserve only what is applied and will be measured in the next cycle. Participants regulated before
+	// loadpoints in the same cycle reserve (batteries); loadpoints do not, only one is regulated per cycle and
+	// Validate is also used for checks.
 	Reserve(power, current float64)
 }
 

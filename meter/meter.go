@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/evcc-io/evcc/api"
@@ -110,10 +111,13 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		// limitSoc expresses normal/holddischarge/charge through the reserve soc (holddischarge uses the live soc),
 		// batteryMode switches the device's operating mode. Configured together the limit is written first.
 		// a mode ends a power setpoint
+		// one write lock per meter: a mode and a setpoint, each a sequence of registers on some devices, never
+		// interleave, also not with the refresh and the hand back of the leases running in their own goroutines
 		var (
 			refresher *batteryPowerRefresher
 			modeLease *batteryLease[api.BatteryMode]
 			setMode   func(api.BatteryMode) error
+			writeMu   sync.Mutex
 		)
 
 		var limitController func(api.BatteryMode) error
@@ -149,6 +153,9 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 			}
 
 			setMode = func(mode api.BatteryMode) error {
+				writeMu.Lock()
+				defer writeMu.Unlock()
+
 				if limitController != nil && slices.Contains(batteryModesSocLimit(), mode) {
 					if err := limitController(mode); err != nil {
 						return err
@@ -196,9 +203,15 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return nil, errors.New("battery power: requires maxchargepower and maxdischargepower")
 			}
 
-			powerS, err := cc.BatteryPower.FloatSetter(ctx, "batteryPower")
+			setPower, err := cc.BatteryPower.FloatSetter(ctx, "batteryPower")
 			if err != nil {
 				return nil, fmt.Errorf("battery power: %w", err)
+			}
+
+			powerS := func(power float64) error {
+				writeMu.Lock()
+				defer writeMu.Unlock()
+				return setPower(power)
 			}
 
 			// the setpoint holds only while the control cycle confirms it, then normal hands control back

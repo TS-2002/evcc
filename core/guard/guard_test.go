@@ -361,6 +361,15 @@ func TestGuardUnsignedCurrent(t *testing.T) {
 		assert.Equal(t, []float64{0}, overrides, "4 A × 690 W covers more than the charging: stops at 0")
 	})
 
+	t.Run("feeding 20 A per phase read as drawn: no more discharging", func(t *testing.T) {
+		bat, fb := powerBattery(t, "bat", 3000, 3000)
+		g := newSimpleGuard(t, &currentMeter{fakeMeter: &fakeMeter{power: -4000}, i: [3]float64{20, 20, 20}}, bat)
+		g.next()
+
+		overrides, _ := fb.written()
+		assert.Empty(t, overrides)
+	})
+
 	t.Run("discharging battery: untouched", func(t *testing.T) {
 		bat, fb := powerBattery(t, "bat", 3000, 3000)
 		g := newSimpleGuard(t, meter(), bat)

@@ -122,7 +122,6 @@ components:
         gridImportLimitValidUntil:
           description: End of the grid import limit, null without one.
           type: string
-          format: date-time
           nullable: true
         gridImportBudget:
           description: Grid import power in W the running slot still allows to keep its average at the grid import limit, null without limit.

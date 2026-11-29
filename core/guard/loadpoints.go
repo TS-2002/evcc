@@ -73,7 +73,8 @@ func (g *Guard) planLoadpoints(now time.Time, c *circuitState, uncoveredW, uncov
 			continue
 		}
 
-		// a loadpoint whose write is in flight or that offers nothing is skipped
+		// a loadpoint whose write is in flight or that offers nothing is skipped. Its share falls on the others, which
+		// are lowered more: the safe side.
 		current, phases, ok := lp.Writer.offered()
 		if !ok {
 			continue
@@ -161,7 +162,8 @@ func (g *Guard) planLoadpoints(now time.Time, c *circuitState, uncoveredW, uncov
 	}
 
 	for _, s := range cc {
-		target := math.Floor(targets[s.name]*1000) / 1000
+		// to the mA towards less load, but never below min current: off is only ever the explicit step above
+		target := max(math.Floor(targets[s.name]*1000)/1000, s.min)
 
 		switch {
 		case off[s.name]:

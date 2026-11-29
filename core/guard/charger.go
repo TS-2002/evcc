@@ -205,8 +205,8 @@ func (w *ChargerWriter) Take() (current float64, enabled bool, fresh bool) {
 // off, nothing when ok is false
 type chargerPlan func(current float64, enabled bool, phases int) (target float64, ok bool)
 
-// lower writes what the plan decides and records the intervention: a lower current, off below the min current. A
-// loadpoint that is off or offers nothing is left alone.
+// lower writes what the plan decides and records the intervention: a lower current, never below the min current,
+// or off when the plan says 0. A loadpoint that is off or offers nothing is left alone.
 func (w *ChargerWriter) lower(until time.Time, decide chargerPlan) (ChargerIntervention, bool, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -229,12 +229,19 @@ func (w *ChargerWriter) lower(until time.Time, decide chargerPlan) (ChargerInter
 	iv := ChargerIntervention{Current: target, Until: until}
 
 	var err error
-	if target < w.min() {
+	if target <= 0 {
 		iv.Current = 0
 		if err = w.charger.Enable(false); err == nil {
 			w.enabled = new(false)
 		}
 	} else {
+		// a rest of the unit conversion never switches off
+		target = max(target, w.min())
+		iv.Current = target
+		if target >= w.current {
+			return ChargerIntervention{}, false, nil
+		}
+
 		if ex, ok := api.Cap[api.ChargerEx](w.charger); ok {
 			err = ex.MaxCurrentMillis(target)
 		} else {

@@ -393,3 +393,23 @@ func TestChargerWriterConcurrentRead(t *testing.T) {
 	currents, _, _ := fc.writes()
 	assert.NotEmpty(t, currents)
 }
+
+// TestGuardLoadpointFractionalMin guards that a fractional current lowered to min current stays at min: the unit
+// conversion leaves 5.999999 A, which must not switch the loadpoint off past its settle window
+func TestGuardLoadpointFractionalMin(t *testing.T) {
+	fc := &fakeCharger{}
+	w := NewChargerWriter(fc)
+	w.SetLimits(6, 3)
+	require.NoError(t, w.Enable(true))
+	ex, ok := api.Cap[api.ChargerEx](w)
+	require.True(t, ok)
+	require.NoError(t, ex.MaxCurrentMillis(10.8))
+	fc.reset()
+
+	g := lpGuard(t, &fakeMeter{power: 13500}, []Loadpoint{{Name: "lp", Title: "lp", Writer: w}})
+	g.next()
+
+	currents, enables, _ := fc.writes()
+	assert.Equal(t, []float64{6}, currents)
+	assert.Empty(t, enables, "not switched off")
+}

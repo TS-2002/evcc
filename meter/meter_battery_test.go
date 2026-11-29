@@ -3,7 +3,9 @@ package meter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,8 +21,9 @@ import (
 func TestBatteryLimitSocWithBatteryMode(t *testing.T) {
 	ctx := context.TODO()
 
+	vm := vmName("compose")
 	js := func(script string) map[string]any {
-		return map[string]any{"source": "js", "vm": "compose", "script": script}
+		return map[string]any{"source": "js", "vm": vm, "script": script}
 	}
 
 	m, err := NewConfigurableFromConfig(ctx, map[string]any{
@@ -58,8 +61,9 @@ func TestBatteryLimitSocWithBatteryMode(t *testing.T) {
 func TestBatteryPower(t *testing.T) {
 	ctx := context.TODO()
 
+	vm := vmName("power")
 	js := func(script string) map[string]any {
-		return map[string]any{"source": "js", "vm": "power", "script": script}
+		return map[string]any{"source": "js", "vm": vm, "script": script}
 	}
 
 	base := func() map[string]any {
@@ -153,8 +157,9 @@ func TestBatteryPower(t *testing.T) {
 	})
 
 	t.Run("refresh ends with a mode", func(t *testing.T) {
+		vm := vmName("refresh")
 		js := func(script string) map[string]any {
-			return map[string]any{"source": "js", "vm": "refresh", "script": script}
+			return map[string]any{"source": "js", "vm": vm, "script": script}
 		}
 
 		cfg := base()
@@ -201,6 +206,13 @@ func TestBatteryPower(t *testing.T) {
 		_, err = NewConfigurableFromConfig(ctx, cfg)
 		require.ErrorContains(t, err, "require soc")
 	})
+}
+
+// vmSeq names a fresh JS VM per test run, -count>1 must not see the state of an earlier run
+var vmSeq atomic.Int64
+
+func vmName(name string) string {
+	return fmt.Sprintf("%s-%d", name, vmSeq.Add(1))
 }
 
 // powerRecorder records what the refresher writes to the device

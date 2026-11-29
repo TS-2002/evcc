@@ -146,16 +146,17 @@ func (site *Site) batteryChargeMeasured(power float64) float64 {
 	return max(0, -power)
 }
 
-// reserveBatteryCharge reserves the charge increase of a battery whose charge setpoint is applied, so loadpoints
-// regulated later in the cycle are offered only the rest. Reserved is what the battery is set to, not what was
-// requested: a battery held at its soc bound reserves nothing.
-func (site *Site) reserveBatteryCharge(share float64, m types.Measurement) {
+// reserveBatteryCharge reserves the charge increase of a battery whose charge setpoint was raised, so loadpoints
+// regulated later in the cycle are offered only the rest. Reserved is what the battery is set to over what it is
+// measured to take, not what was requested: a battery held at its soc bound reserves nothing, and a battery that
+// does not follow its setpoint reserves only in the cycle the setpoint rises.
+func (site *Site) reserveBatteryCharge(share, step float64, m types.Measurement) {
 	if site.circuit == nil {
 		return
 	}
 
 	// shortcut: three-phase battery, as in the start gate of #34401
-	if increase := share - site.batteryChargeMeasured(m.Power); increase > 0 {
+	if increase := min(share-site.batteryChargeMeasured(m.Power), step); increase > 0 {
 		site.circuit.Reserve(increase, grid.PowerToCurrent(increase, 3))
 	}
 }
@@ -464,6 +465,9 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 					delete(site.batteryPowerWritten, name)
 				}
 
+				// charge setpoint before this cycle, none when entering power control
+				previous, hasPrevious := site.batteryPowerWritten[name]
+
 				written, err := site.writeBatteryPower(name, bpc, -share, time.Now())
 				if err != nil {
 					if !errors.Is(err, api.ErrNotAvailable) {
@@ -473,11 +477,24 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 				}
 
 				site.batteryModeApplied[name] = api.BatteryCharge
-				var m types.Measurement
-				if i < len(devices) {
-					m = devices[i]
+
+				// like a loadpoint, the battery counts with what is measured; only the cycle that raises the
+				// charge setpoint reserves the step the meter cannot show yet
+				if written && (!hasPrevious || share > -previous.power) {
+					var m types.Measurement
+					if i < len(devices) {
+						m = devices[i]
+					}
+
+					// a raise reserves its step only, entering power control the whole charge not measured yet
+					step := share
+					if hasPrevious {
+						step = share + previous.power
+					}
+
+					site.reserveBatteryCharge(share, step, m)
 				}
-				site.reserveBatteryCharge(share, m)
+
 				if written {
 					site.log.DEBUG.Printf("set battery %s power: %.0fW", deviceTitleOrName(dev), -share)
 				}

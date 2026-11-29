@@ -72,7 +72,7 @@ func (site *Site) recordBatteryDischarge() {
 	}
 
 	power, modeOnly := site.controllableBatteries()
-	bb := append(power, modeOnly...)
+	bb := slices.Concat(power, modeOnly)
 	if len(bb) == 0 {
 		return
 	}

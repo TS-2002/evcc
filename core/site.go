@@ -128,6 +128,10 @@ type Site struct {
 	batteryPowerExternal     *float64                        // Battery power setpoint (external, runtime only), W, positive discharges
 	batteryModeWatchdog      bool                            // external battery control watchdog running
 	batteryModeApplied       map[string]api.BatteryMode      // Battery mode last applied per battery meter
+	batteryModeOnlyStopped   bool                            // Batteries without power setpoint stopped grid charging, mixed with power controlled ones
+	batteryModeOnlyMode      api.BatteryMode                 // Mode of batteries without power setpoint mixed with power controlled ones, unknown = site mode
+	batteryCircuitRef        api.Circuit                     // Circuit the controllable batteries sit in, nil = root circuit
+	batteryPhases            map[string]int                  // Phases per controllable battery
 
 	optimizer optimizerState // optimizer runs, cached results and suggestions
 
@@ -340,6 +344,20 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 			return err
 		}
 		site.collectors[ref] = me
+	}
+
+	// battery circuit and phases for load management
+	if err := site.configureBatteryCircuit(func(name string) (api.Circuit, error) {
+		dev, err := config.Circuits().ByName(name)
+		if err != nil {
+			return nil, err
+		}
+		if dev.Instance() == nil {
+			return nil, errors.New("missing circuit instance")
+		}
+		return dev.Instance(), nil
+	}); err != nil {
+		return err
 	}
 
 	// additional meters used only for monitoring

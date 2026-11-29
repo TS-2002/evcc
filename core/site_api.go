@@ -821,16 +821,9 @@ func (site *Site) SetBatteryPowerExternal(power *float64) error {
 		return fmt.Errorf("invalid battery power: %v", *power)
 	}
 
-	if names, _, _ := site.powerBatteries(); len(names) == 0 {
+	// batteries without a power setpoint are held while it is active, see updateBatteryMode
+	if len(site.powerBatteries()) == 0 {
 		return ErrBatteryControlNotAvailable
-	}
-
-	// shortcut: the setpoint runs in charge mode, a controllable battery without a power setpoint would grid
-	// charge at full power while the setpoint discharges. Mixed batteries are rejected until they are split.
-	for _, dev := range site.batteryMeters {
-		if meter := dev.Instance(); api.HasCap[api.BatteryController](meter) && !api.HasCap[api.BatteryPowerController](meter) {
-			return ErrBatteryControlNotAvailable
-		}
 	}
 
 	site.Lock()

@@ -1424,6 +1424,9 @@ func configureSiteAndLoadpoints(conf *globalconfig.All) (*core.Site, error) {
 		conf.Interval = time.Duration(d)
 	}
 
+	// before the meters: a battery power setpoint expires after a few control cycles without confirmation
+	meter.SetControlInterval(conf.Interval)
+
 	var errs []error
 
 	if err := configureDevices(*conf); err != nil {

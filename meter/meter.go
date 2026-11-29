@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/api/implement"
@@ -37,6 +38,13 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		BatteryMode           *plugin.Config // optional
 		BatteryModes          []string       // optional, modes supported by batteryMode if it cannot report them itself
 		BatteryPower          *plugin.Config // optional, requires batteryMode to hand control back
+		BatteryPowerRefresh   time.Duration  // optional, rewrites the power setpoint this often while it holds
+		BatteryPowerFallback  time.Duration  // optional, the device ends a setpoint by itself after this long, declared by the template
+		BatteryPowerTimeout   time.Duration  // optional, a setpoint not confirmed by the control cycle for this long hands control back (normal), default 3 cycles, at most the fallback
+
+		// battery load management, read by the site
+		BatteryCircuit string `mapstructure:"circuit"` // optional, circuit the battery sits in
+		BatteryPhases  int    `mapstructure:"phases"`  // optional, 1 or 3
 	}
 
 	if err := util.DecodeOther(other, &cc); err != nil {
@@ -49,6 +57,10 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 	}
 	if cc.batterySocLimitsCtx.MaxSoc == nil {
 		cc.batterySocLimitsCtx.MaxSoc = 100
+	}
+
+	if cc.Soc == nil && (cc.BatteryCircuit != "" || cc.BatteryPhases != 0) {
+		return nil, errors.New("circuit and phases: require soc (battery)")
 	}
 
 	powerG, energyG, returnG, err := cc.Energy.Configure(ctx)
@@ -97,6 +109,12 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 
 		// limitSoc expresses normal/holddischarge/charge through the reserve soc (holddischarge uses the live soc),
 		// batteryMode switches the device's operating mode. Configured together the limit is written first.
+		// a mode ends a power setpoint
+		var (
+			refresher *batteryPowerRefresher
+			setMode   func(api.BatteryMode) error
+		)
+
 		var limitController func(api.BatteryMode) error
 		if cc.LimitSoc != nil {
 			limitSocS, err := cc.LimitSoc.FloatSetter(ctx, "limitSoc")
@@ -129,13 +147,20 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return nil, errors.New("battery mode: no supported modes, add batteryModes")
 			}
 
-			implement.Has(m, implement.BatteryController(implement.BatteryModes(modes...), func(mode api.BatteryMode) error {
+			setMode = func(mode api.BatteryMode) error {
 				if limitController != nil && slices.Contains(batteryModesSocLimit(), mode) {
 					if err := limitController(mode); err != nil {
 						return err
 					}
 				}
 				return modeS(int64(mode))
+			}
+
+			implement.Has(m, implement.BatteryController(implement.BatteryModes(modes...), func(mode api.BatteryMode) error {
+				if refresher != nil {
+					refresher.Stop()
+				}
+				return setMode(mode)
 			}))
 
 		case limitController != nil:
@@ -156,7 +181,19 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return nil, fmt.Errorf("battery power: %w", err)
 			}
 
-			implement.Has(m, implement.BatteryPowerController(powerS))
+			// the setpoint holds only while the control cycle confirms it, then normal hands control back
+			timeout, err := batteryPowerTimeout(cc.BatteryPowerTimeout, cc.BatteryPowerRefresh, cc.BatteryPowerFallback, getControlInterval())
+			if err != nil {
+				return nil, err
+			}
+
+			refresher = newBatteryPowerRefresher(ctx, powerS, func() error {
+				return setMode(api.BatteryNormal)
+			}, cc.BatteryPowerRefresh, timeout)
+
+			implement.Has(m, implement.BatteryPowerController(refresher.SetBatteryPower))
+		} else if cc.BatteryPowerRefresh > 0 || cc.BatteryPowerTimeout > 0 || cc.BatteryPowerFallback > 0 {
+			return nil, errors.New("battery power refresh/timeout/fallback: requires batterypower")
 		}
 
 		return m, nil

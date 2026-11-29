@@ -84,17 +84,34 @@ func runMeter(cmd *cobra.Command, args []string) {
 			log.FATAL.Fatalln(err)
 		}
 
-		for _, v := range config.Instances(meters) {
-			if b, ok := api.Cap[api.BatteryPowerController](v); ok {
-				if err := b.SetBatteryPower(power); err != nil {
-					log.FATAL.Fatalln("set battery power:", err)
+		setPower := func() {
+			for _, v := range config.Instances(meters) {
+				if b, ok := api.Cap[api.BatteryPowerController](v); ok {
+					if err := b.SetBatteryPower(power); err != nil {
+						log.FATAL.Fatalln("set battery power:", err)
+					}
 				}
 			}
 		}
 
+		setPower()
+
+		// the setpoint expires without confirmation, confirm it like the control cycle while waiting
 		if d, err := cmd.Flags().GetDuration(flagBatteryModeWait); d > 0 && err == nil {
 			log.INFO.Println("waiting for:", d)
-			time.Sleep(d)
+
+			tick := time.NewTicker(5 * time.Second)
+			defer tick.Stop()
+
+			for end := time.After(d); ; {
+				select {
+				case <-tick.C:
+					setPower()
+					continue
+				case <-end:
+				}
+				break
+			}
 		}
 	}
 

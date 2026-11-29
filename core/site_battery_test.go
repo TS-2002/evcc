@@ -641,6 +641,8 @@ func TestBatteryGridChargeCircuit(t *testing.T) {
 			}
 
 			circuit := api.NewMockCircuit(ctrl)
+			circuit.EXPECT().GetParent().Return(nil).AnyTimes()
+			circuit.EXPECT().GetTitle().Return("root").AnyTimes()
 			circuit.EXPECT().GetMaxPower().Return(10000.0).AnyTimes()
 			circuit.EXPECT().GetChargePower().Return(tc.circuitPower).AnyTimes()
 			circuit.EXPECT().HasMeter().Return(!tc.meterless).AnyTimes()
@@ -696,6 +698,8 @@ func TestBatteryGridChargeStopPower(t *testing.T) {
 	batCon.EXPECT().SetBatteryMode(gomock.Any()).AnyTimes()
 
 	circuit := api.NewMockCircuit(ctrl)
+	circuit.EXPECT().GetParent().Return(nil).AnyTimes()
+	circuit.EXPECT().GetTitle().Return("root").AnyTimes()
 	circuit.EXPECT().HasMeter().Return(true).AnyTimes()
 	circuit.EXPECT().GetMaxPower().Return(10000.0).AnyTimes()
 	circuit.EXPECT().GetChargePower().Return(12000.0).AnyTimes()

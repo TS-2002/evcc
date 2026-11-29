@@ -687,8 +687,12 @@ render: |
                 encoding: uint16
   {{- if and .maxchargepower .maxdischargepower }}
   # power setpoint: positive discharges, negative charges, 0 holds the battery idle
-  # (forced charge with 0 W). The forced period (47083) expires after 2 minutes,
-  # the inverter then returns to self-consumption; evcc refreshes on change and every minute.
+  # (forced charge with 0 W). The forced period (47083, minutes, 1..1440) is set to its
+  # minimum of 1 minute: the inverter then returns to self-consumption by itself
+  # (batterypowerfallback). The meter writes on change and refreshes every 20 s
+  # (batterypowerrefresh) while evcc's control cycle confirms the setpoint. Unconfirmed
+  # for 3 cycles, at most the fallback (batterypowertimeout), the meter writes normal at
+  # once; the forced period is only the net if that write fails.
   # batterymode normal hands control back, stops the forced mode and restores the power
   # caps 47075/47077; evcc sets normal before the first setpoint, so the caps are not written here.
   batterypower:
@@ -759,7 +763,7 @@ render: |
           if p > limit { p = limit }
           p
       - source: const
-        value: 2 # Minutes
+        value: 1 # Minutes, the minimum: the device's own fallback (batterypowerfallback)
         set:
           source: modbus
           {{- include "modbus" . | indent 8 }}
@@ -791,6 +795,8 @@ render: |
           mode := 1 // charge, also holds the battery idle at 0 W
           if batteryPower > 0 { mode = 2 } // discharge
           mode
+  batterypowerrefresh: 20s # inside the forced period
+  batterypowerfallback: 1m # forced period (47083)
   {{- end }}
   {{- include "battery-params" . }}
   {{- end }}

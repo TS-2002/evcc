@@ -499,6 +499,9 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 	// the guard's interventions bound what the cycle writes for their hold, the guard learns what was written
 	interventions, guardEnded := site.guardInterventions()
 
+	// the shutdown hands back a setpoint held under a normal site mode, it must not read the map of the cycle
+	defer func() { site.batteryPowerHeld.Store(len(site.batteryPowerWritten) > 0) }()
+
 	devices := site.state().battery.Devices
 	measurement := func(i int) types.Measurement {
 		if i < len(devices) {
@@ -792,4 +795,25 @@ func (site *Site) batteryModeHeld() bool {
 		}
 	}
 	return false
+}
+
+// shutdownHandBack reports whether the batteries are handed back at shutdown: a modified site mode, or a power
+// setpoint held under a normal one. Called from the shutdown goroutine, the setpoint state comes from a flag the
+// cycle sets.
+func (site *Site) shutdownHandBack() bool {
+	return batteryModeModified(site.GetBatteryMode()) || site.batteryPowerHeld.Load()
+}
+
+// handBackBatteries hands every battery with a power setpoint back to its device once, before the first control
+// cycle: after a crash and restart a device may still hold the last setpoint. A failure is retried by the meter.
+func (site *Site) handBackBatteries() {
+	for _, dev := range site.batteryMeters {
+		hb, ok := api.Cap[api.BatteryHandBacker](dev.Instance())
+		if !ok {
+			continue
+		}
+		if err := hb.HandBack(); err != nil {
+			site.log.WARN.Printf("battery %s: hand back at start: %v, retrying", deviceTitleOrName(dev), err)
+		}
+	}
 }

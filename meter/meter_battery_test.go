@@ -99,8 +99,8 @@ func TestBatteryPower(t *testing.T) {
 		log, err := logG()
 		require.NoError(t, err)
 
-		// handed back at start with 0 W, then the setpoints
-		require.Equal(t, "0;-2000;0;1500;", log)
+		// building the meter writes nothing, the site hands back at start
+		require.Equal(t, "-2000;0;1500;", log)
 	})
 
 	t.Run("requires power limits", func(t *testing.T) {

@@ -59,14 +59,24 @@ func handBackMeter(t *testing.T, name string, extra map[string]any) (api.Meter, 
 	}
 }
 
+// handBack hands the battery back as the site does at start
+func handBack(t *testing.T, m api.Meter) error {
+	t.Helper()
+	hb, ok := api.Cap[api.BatteryHandBacker](m)
+	require.True(t, ok)
+	return hb.HandBack()
+}
+
 // TestBatteryHandBackWithMode guards N18: a battery with a setpoint and a mode register is handed back with 0 W first,
-// then normal, also at start before the first cycle
+// then normal, also at start before the first cycle. Building the meter writes nothing.
 func TestBatteryHandBackWithMode(t *testing.T) {
 	m, log := handBackMeter(t, "handback-mode", map[string]any{
 		"batterymode":  "mode",
 		"batterymodes": []string{"normal", "charge"},
 	})
 
+	assert.Empty(t, log(), "building writes nothing")
+	require.NoError(t, handBack(t, m))
 	assert.Equal(t, "p0;m1;", log(), "handed back at start")
 
 	bpc, ok := api.Cap[api.BatteryPowerController](m)
@@ -94,7 +104,10 @@ func TestBatteryHandBackPowerFails(t *testing.T) {
 	require.True(t, ok)
 
 	require.Error(t, bc.SetBatteryMode(api.BatteryNormal), "the failed 0 W is reported")
-	assert.Equal(t, "m1;m1;", log(), "normal written at start and now, despite 0 W failing")
+	assert.Equal(t, "m1;", log(), "normal written despite 0 W failing")
+
+	require.Error(t, handBack(t, m), "the start hand back reports it too, the meter retries")
+	assert.Equal(t, "m1;m1;", log())
 }
 
 // TestBatteryHandBackWithoutMode guards N18: a battery with a setpoint but no mode register has no normal of its
@@ -102,6 +115,8 @@ func TestBatteryHandBackPowerFails(t *testing.T) {
 func TestBatteryHandBackWithoutMode(t *testing.T) {
 	m, log := handBackMeter(t, "handback-nomode", nil)
 
+	assert.Empty(t, log(), "building writes nothing")
+	require.NoError(t, handBack(t, m))
 	assert.Equal(t, "p0;", log(), "handed back at start")
 
 	bc, ok := api.Cap[api.BatteryController](m)
@@ -127,6 +142,7 @@ func TestBatteryHandBackWithoutModeLimitSoc(t *testing.T) {
 		"limitsoc": "limit",
 	})
 
+	require.NoError(t, handBack(t, m))
 	assert.Equal(t, "p0;l10;", log(), "handed back at start")
 
 	bc, ok := api.Cap[api.BatteryController](m)
@@ -141,7 +157,7 @@ func TestBatteryLeaseHandBack(t *testing.T) {
 	r, rec, _, step := newTestRefresher(t, 0, 30*time.Second)
 	rec.normErr = []error{assert.AnError}
 
-	r.HandBack()
+	require.Error(t, r.HandBack())
 	_, normals := rec.counts()
 	assert.Zero(t, normals, "first try failed")
 

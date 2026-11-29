@@ -7,7 +7,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryModeConfirmer,BatteryPowerController,BatteryPowerOverrider,BatterySocLimiter,Circuit,ConsumptionLimiter,Dimmer,HEMS,Tariff
+//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryHandBacker,BatteryModeConfirmer,BatteryPowerController,BatteryPowerOverrider,BatterySocLimiter,Circuit,ConsumptionLimiter,Dimmer,HEMS,Tariff
 
 // Meter provides total active power in W
 type Meter interface {
@@ -110,6 +110,14 @@ type BatteryPowerController interface {
 // forced mode nor leaves a held mode behind.
 type BatteryModeConfirmer interface {
 	ConfirmBatteryMode() error
+}
+
+// BatteryHandBacker optionally hands a battery with a power setpoint back to the device once, before the first
+// control cycle: after a crash and restart the device may still hold the last setpoint. 0 W first, then normal;
+// without a mode register 0 W. A failure is returned and retried in the background until it succeeds or a new
+// setpoint is set. Only the site calls it, a meter built for a test or the command line writes nothing.
+type BatteryHandBacker interface {
+	HandBack() error
 }
 
 // BatteryPowerOverrider optionally changes a held battery power setpoint without confirming it, for a fast guard

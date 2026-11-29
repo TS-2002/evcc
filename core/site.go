@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,6 +134,7 @@ type Site struct {
 	batteryModeOnlyStopped   bool                            // Batteries without power setpoint stopped grid charging, mixed with power controlled ones
 	batteryModeOnlyMode      api.BatteryMode                 // Mode of batteries without power setpoint mixed with power controlled ones, unknown = site mode
 	batteryCircuitRef        api.Circuit                     // Circuit the controllable batteries sit in, nil = root circuit
+	batteryPowerHeld         atomic.Bool                     // a power setpoint is held, set by the cycle for the shutdown
 	guard                    *guard.Guard                    // fast guard over the circuits, nil without
 	batteryWriters           map[string]*guard.Writer        // write path per battery shared with the guard, nil without guard
 	guardActive              map[string]bool                 // batteries with a running guard intervention
@@ -436,7 +438,7 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 	// revert battery mode on shutdown, also a power setpoint held under a normal site mode: the meter hands it back
 	// with 0 W first
 	shutdown.Register(func() {
-		if mode := site.GetBatteryMode(); batteryModeModified(mode) || len(site.batteryPowerWritten) > 0 {
+		if site.shutdownHandBack() {
 			if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
 				site.log.ERROR.Println("battery mode:", err)
 			}
@@ -1685,6 +1687,9 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 	if site.IsConfigured() {
 		go site.loopLoadpoints(loadpointChan)
 	}
+
+	// a device may still hold the last setpoint of a previous run
+	site.handBackBatteries()
 
 	// the guard runs beside the cycle and never waits for it
 	site.runGuard(stopC)

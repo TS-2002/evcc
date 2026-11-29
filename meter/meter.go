@@ -261,9 +261,10 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				}))
 				implement.Has(m, implement.BatteryPowerOverrider(refresher.Override))
 
-				// after a crash and restart the device may still hold the last setpoint: handed back before the
-				// first control cycle, retried until it succeeds
-				refresher.HandBack()
+				// after a crash and restart the device may still hold the last setpoint: the site hands it back before
+				// the first control cycle. Building the meter writes nothing, a test or command line instance must not
+				// touch a device a running evcc controls.
+				implement.Has(m, implement.BatteryHandBacker(refresher.HandBack))
 			}
 		}
 

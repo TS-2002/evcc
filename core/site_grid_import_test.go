@@ -133,6 +133,6 @@ func TestBatteryDischargeRecorded(t *testing.T) {
 		siteState:     siteState{gridPower: 6000, battery: types.BatteryState{Power: 3000}},
 	}
 
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 	assert.Equal(t, 1000.0, c.ValidatePower(0, 9000))
 }

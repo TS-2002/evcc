@@ -113,7 +113,7 @@ func TestApplyBatteryMode(t *testing.T) {
 		if tc.expected != api.BatteryUnknown {
 			batCon.EXPECT().SetBatteryMode(tc.expected).Times(1)
 		}
-		site.updateBatteryMode(false, false, api.Rate{})
+		site.updateBatteryMode(false, false, api.Rate{}, 0)
 
 		if tc.internal != api.BatteryNormal {
 			assert.Equal(t, tc.expected, site.batteryMode)
@@ -277,7 +277,7 @@ func TestBatterySocLimitsReadOnce(t *testing.T) {
 	}
 
 	site.updateBatteryMeters()
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	ctrl.Finish()
 }
@@ -299,7 +299,7 @@ func TestBatteryHoldAppliedOnce(t *testing.T) {
 	batCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge).Times(1)
 
 	for range 3 {
-		site.updateBatteryMode(true, false, api.Rate{})
+		site.updateBatteryMode(true, false, api.Rate{}, 0)
 	}
 
 	ctrl.Finish()
@@ -326,7 +326,7 @@ func TestBatteryHoldNotShared(t *testing.T) {
 	fullCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge).Times(1)
 	emptyCon.EXPECT().SetBatteryMode(gomock.Any()).Times(0)
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	ctrl.Finish()
 }
@@ -411,13 +411,13 @@ func TestExternalBatteryModeChange(t *testing.T) {
 		if tc.expected != api.BatteryUnknown {
 			batCon.EXPECT().SetBatteryMode(tc.expected).Times(1)
 		}
-		site.updateBatteryMode(false, false, api.Rate{})
+		site.updateBatteryMode(false, false, api.Rate{}, 0)
 		if !ctrl.Satisfied() {
 			ctrl.Finish()
 		}
 
 		// 3. verify required external mode only applied once
-		site.updateBatteryMode(false, false, api.Rate{})
+		site.updateBatteryMode(false, false, api.Rate{}, 0)
 		if !ctrl.Satisfied() {
 			ctrl.Finish()
 		}
@@ -434,7 +434,7 @@ func TestExternalBatteryModeChange(t *testing.T) {
 		if tc.expected != api.BatteryNormal {
 			batCon.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1)
 		}
-		site.updateBatteryMode(false, false, api.Rate{})
+		site.updateBatteryMode(false, false, api.Rate{}, 0)
 
 		// timer disabled
 		assert.True(t, site.batteryModeExternalTimer.IsZero())
@@ -495,7 +495,7 @@ func TestForcedBatteryChargeLimits(t *testing.T) {
 			batCon.EXPECT().SetBatteryMode(tc.expected).Times(1)
 		}
 
-		site.updateBatteryMode(true, false, api.Rate{})
+		site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 		ctrl.Finish()
 	}
@@ -555,7 +555,7 @@ func TestForcedBatteryDischargeLimits(t *testing.T) {
 			batCon.EXPECT().SetBatteryMode(tc.expected).Times(1)
 		}
 
-		site.updateBatteryMode(false, true, api.Rate{})
+		site.updateBatteryMode(false, true, api.Rate{}, 0)
 
 		ctrl.Finish()
 	}
@@ -590,7 +590,7 @@ func TestBatteryDischargeHemsCurtailed(t *testing.T) {
 
 	batCon.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1)
 
-	site.updateBatteryMode(false, true, api.Rate{})
+	site.updateBatteryMode(false, true, api.Rate{}, 0)
 
 	ctrl.Finish()
 }
@@ -678,7 +678,7 @@ func TestBatteryGridChargeCircuit(t *testing.T) {
 				circuit.EXPECT().Reserve(power, grid.PowerToCurrent(power, 3)).Times(1)
 			}
 
-			site.updateBatteryMode(true, false, api.Rate{})
+			site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 			assert.Equal(t, tc.expect, site.GetBatteryMode())
 			if tc.mode == api.BatteryCharge && tc.expect == api.BatteryNormal {
@@ -720,12 +720,12 @@ func TestBatteryGridChargeStopPower(t *testing.T) {
 	}
 
 	// idle battery: stop keeps the previous charge power
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, api.BatteryNormal, site.GetBatteryMode())
 	assert.Equal(t, 3000.0, site.batteryChargeStopPower)
 
 	// grid charging no longer requested
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 	assert.Equal(t, api.BatteryNormal, site.GetBatteryMode())
 	assert.Zero(t, site.batteryChargeStopPower)
 }

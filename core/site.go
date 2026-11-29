@@ -132,6 +132,13 @@ type Site struct {
 	batteryModeOnlyStopped   bool                            // Batteries without power setpoint stopped grid charging, mixed with power controlled ones
 	batteryModeOnlyMode      api.BatteryMode                 // Mode of batteries without power setpoint mixed with power controlled ones, unknown = site mode
 	batteryCircuitRef        api.Circuit                     // Circuit the controllable batteries sit in, nil = root circuit
+	batteryPowerOverride     bool                            // Power controlled batteries run in power control outside grid charging (peak cover, discharge lock)
+	batteryPeakCover         bool                            // Power controlled batteries cover the import over the grid import limit
+	batteryPeakIdle          int                             // Cycles the peak cover has not discharged
+	batteryLockRequested     bool                            // The discharge lock is required this cycle (batteryDischargeControl, fast charging while grid discharge)
+	batteryModeReleased      bool                            // Nothing beyond normal is required this cycle
+	batteryLockCycles        int                             // Cycles the discharge lock still holds after its trigger ended
+	batteryLockPrev          *float64                        // House load to cover computed in the previous cycle
 	batteryPhases            map[string]int                  // Phases per controllable battery
 
 	optimizer optimizerState // optimizer runs, cached results and suggestions
@@ -1430,7 +1437,7 @@ func (site *Site) update(lp updater) {
 	site.publish(keys.BatteryGridDischargeActive, batteryGridDischargeActive)
 
 	// the battery has priority: it reserves its grant in the circuit, loadpoints are offered the rest
-	site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
+	site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate, totalChargePower)
 
 	if err == nil {
 		site.updatePower(lp, state, totalChargePower, consumption, feedin)

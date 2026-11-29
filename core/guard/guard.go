@@ -70,8 +70,7 @@ type circuitState struct {
 	lastValid   time.Time
 	blind       bool
 	blindWarned time.Time
-	overSince   time.Time // over the limit within the margin, for the band
-	idle        bool      // over the limit with nothing left to lower, warned
+	idle        bool // over the limit with nothing left to lower, warned
 
 	mu     sync.Mutex
 	status Status
@@ -88,9 +87,7 @@ type Guard struct {
 
 	busy sync.Map // device key → *atomic.Bool, a hanging call blocks only its own device
 
-	cycleDone     atomic.Int64 // unix nano of the last control cycle, 0 = none yet
-	cycleInterval atomic.Int64
-	started       time.Time
+	started time.Time
 
 	onTick func() // test only, called after each tick
 }
@@ -142,31 +139,6 @@ func (g *Guard) Status(name string) (Status, bool) {
 		return res, true
 	}
 	return Status{}, false
-}
-
-// CycleDone tells the guard that a control cycle ran, for the band
-func (g *Guard) CycleDone() {
-	g.cycleDone.Store(g.clock.Now().UnixNano())
-}
-
-// SetCycleInterval sets the control cycle's interval, for the band
-func (g *Guard) SetCycleInterval(d time.Duration) {
-	g.cycleInterval.Store(int64(d))
-}
-
-// cycleHangs reports whether the control cycle missed three intervals
-func (g *Guard) cycleHangs(now time.Time) bool {
-	interval := time.Duration(g.cycleInterval.Load())
-	if interval <= 0 {
-		return false
-	}
-
-	last := g.started
-	if v := g.cycleDone.Load(); v > 0 {
-		last = time.Unix(0, v)
-	}
-
-	return now.Sub(last) > 3*interval
 }
 
 // Run runs the guard until the context ends. It never waits for the control cycle.
@@ -486,20 +458,8 @@ func (g *Guard) tick() {
 		}
 		c.lastValid = now
 
+		// within the margin only the control cycle lowers
 		e := over(m, c.Config.Margin)
-
-		// within the margin the control cycle lowers, unless it hangs or the overload lasts (band, off by default)
-		switch band := over(m, 0); {
-		case e.any() || !band.any():
-			c.overSince = time.Time{}
-		case c.Config.Band:
-			if c.overSince.IsZero() {
-				c.overSince = now
-			}
-			if now.Sub(c.overSince) >= c.Config.Hold || g.cycleHangs(now) {
-				e = band
-			}
-		}
 
 		if !e.any() {
 			c.idle = false

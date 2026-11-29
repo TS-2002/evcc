@@ -661,61 +661,6 @@ func TestGuardHangingMeter(t *testing.T) {
 	assert.Equal(t, []api.BatteryMode{api.BatteryNormal}, modes)
 }
 
-// TestGuardBand guards the band within the margin: off by default, on it acts after hold or when the cycle hangs,
-// down to the limit
-func TestGuardBand(t *testing.T) {
-	band := circuit.DefaultGuardConfig()
-	band.Band = true
-
-	t.Run("off", func(t *testing.T) {
-		bat, fb := powerBattery(t, "bat", -5000, -5000)
-		g := newSimpleGuard(t, &fakeMeter{power: 10500}, bat)
-		g.SetCycleInterval(10 * time.Second)
-
-		for range 30 {
-			g.next()
-		}
-
-		overrides, _ := fb.written()
-		assert.Empty(t, overrides)
-	})
-
-	t.Run("lasting overload", func(t *testing.T) {
-		bat, fb := powerBattery(t, "bat", -5000, -5000)
-		g := newTestGuard(t, []testCircuit{{name: "main", meter: &fakeMeter{power: 10500}, batteries: []string{"bat"}, cfg: &band}}, bat)
-
-		for range 12 {
-			g.CycleDone()
-			g.next()
-		}
-		overrides, _ := fb.written()
-		assert.Empty(t, overrides, "within the hold")
-
-		g.CycleDone()
-		g.next()
-		overrides, _ = fb.written()
-		assert.Equal(t, []float64{-4500}, overrides, "down to the limit, not below")
-	})
-
-	t.Run("hanging cycle", func(t *testing.T) {
-		bat, fb := powerBattery(t, "bat", -5000, -5000)
-		g := newTestGuard(t, []testCircuit{{name: "main", meter: &fakeMeter{power: 10500}, batteries: []string{"bat"}, cfg: &band}}, bat)
-		g.SetCycleInterval(10 * time.Second)
-		g.CycleDone()
-
-		// three cycles missed after more than 30 s
-		for range 6 {
-			g.next()
-		}
-		overrides, _ := fb.written()
-		assert.Empty(t, overrides)
-
-		g.next()
-		overrides, _ = fb.written()
-		assert.Equal(t, []float64{-4500}, overrides)
-	})
-}
-
 // TestGuardConcurrentRead guards S4: the guard reads a meter while the cycle reads it
 func TestGuardConcurrentRead(t *testing.T) {
 	m := &phaseMeter{currentMeter: &currentMeter{fakeMeter: &fakeMeter{power: 5000}, i: [3]float64{8, 8, 8}}, p: [3]float64{1700, 1700, 1600}}

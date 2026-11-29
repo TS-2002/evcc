@@ -37,7 +37,6 @@ func TestGuardConfig(t *testing.T) {
 		{"hold below interval", map[string]any{"hold": "4s"}, true, false, true},
 		{"margin as percent", map[string]any{"margin": 10}, true, false, true},
 		{"margin over half", map[string]any{"margin": 0.6}, true, false, true},
-		{"band", map[string]any{"band": true}, true, true, false},
 		{"invalid", 42, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

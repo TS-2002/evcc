@@ -18,7 +18,6 @@ type GuardConfig struct {
 	DeviceTimeout time.Duration // per read or write of a device, no retries
 	Timeout       time.Duration // without a measurement for this long the guard is blind and releases the batteries
 	Hold          time.Duration // after an intervention the control cycle raises the device again only after this
-	Band          bool          // also act within the margin when the control cycle hangs or the overload lasts for hold
 }
 
 // DefaultGuardConfig returns the guard defaults

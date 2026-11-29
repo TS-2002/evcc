@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/circuit"
@@ -137,12 +136,10 @@ func (site *Site) guardOffWarning(c api.Circuit, batteries []guard.Battery) stri
 }
 
 // runGuard runs the guard beside the control cycle until stopped
-func (site *Site) runGuard(stopC chan struct{}, interval time.Duration) {
+func (site *Site) runGuard(stopC chan struct{}) {
 	if site.guard == nil {
 		return
 	}
-
-	site.guard.SetCycleInterval(interval)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -151,13 +148,6 @@ func (site *Site) runGuard(stopC chan struct{}, interval time.Duration) {
 	}()
 
 	go site.guard.Run(ctx)
-}
-
-// guardCycleDone tells the guard that a control cycle ran
-func (site *Site) guardCycleDone() {
-	if site.guard != nil {
-		site.guard.CycleDone()
-	}
 }
 
 // batteryModeSetter is the battery's mode write path: its guard writer, else the meter

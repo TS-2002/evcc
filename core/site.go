@@ -1397,9 +1397,6 @@ func (site *Site) reservedPVPower(lp updater) float64 {
 func (site *Site) update(lp updater) {
 	site.log.DEBUG.Println("----")
 
-	// the guard's band acts within the margin when the cycle hangs
-	defer site.guardCycleDone()
-
 	// smart cost and battery mode handling
 	consumption, err := site.tariffRates(api.TariffUsagePlanner)
 	if err != nil {
@@ -1689,7 +1686,7 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 	}
 
 	// the guard runs beside the cycle and never waits for it
-	site.runGuard(stopC, interval)
+	site.runGuard(stopC)
 
 	site.update(<-loadpointChan) // start immediately
 

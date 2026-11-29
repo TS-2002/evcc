@@ -2,10 +2,12 @@ package meter
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/benbjohnson/clock"
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/plugin"
 	"github.com/evcc-io/evcc/util"
@@ -131,6 +133,14 @@ func TestBatteryPower(t *testing.T) {
 		require.ErrorContains(t, err, "requires batterypower")
 	})
 
+	t.Run("timeout requires batterypower", func(t *testing.T) {
+		cfg := base()
+		cfg["batterypowertimeout"] = "2m"
+
+		_, err := NewConfigurableFromConfig(ctx, cfg)
+		require.ErrorContains(t, err, "requires batterypower")
+	})
+
 	t.Run("refresh ends with a mode", func(t *testing.T) {
 		js := func(script string) map[string]any {
 			return map[string]any{"source": "js", "vm": "refresh", "script": script}
@@ -182,42 +192,170 @@ func TestBatteryPower(t *testing.T) {
 	})
 }
 
-// TestBatteryPowerRefresh guards that the meter rewrites the setpoint until a battery mode is set (S3): the core
-// writes on change only, the template declares how often the device needs it
-func TestBatteryPowerRefresh(t *testing.T) {
-	var (
-		mu     sync.Mutex
-		writes []float64
-	)
+// powerRecorder records what the refresher writes to the device
+type powerRecorder struct {
+	mu      sync.Mutex
+	writes  []float64
+	normals int
+	setErr  error
+	normErr []error // returned by the next normal writes, then nil
+}
 
-	r := newBatteryPowerRefresher(context.Background(), func(p float64) error {
-		mu.Lock()
-		defer mu.Unlock()
-		writes = append(writes, p)
-		return nil
-	}, 10*time.Millisecond)
+func (p *powerRecorder) set(power float64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.setErr != nil {
+		return p.setErr
+	}
+	p.writes = append(p.writes, power)
+	return nil
+}
 
-	count := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(writes)
+func (p *powerRecorder) normal() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.normErr) > 0 {
+		err := p.normErr[0]
+		p.normErr = p.normErr[1:]
+		return err
+	}
+	p.normals++
+	return nil
+}
+
+func (p *powerRecorder) counts() (int, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.writes), p.normals
+}
+
+// newTestRefresher returns a refresher on a fake clock and a step that advances it by one check and waits for it
+func newTestRefresher(t *testing.T, refresh, timeout time.Duration) (*batteryPowerRefresher, *powerRecorder, *clock.Mock, func()) {
+	t.Helper()
+
+	rec := new(powerRecorder)
+	r := newBatteryPowerRefresher(t.Context(), rec.set, rec.normal, refresh, timeout)
+
+	clk := clock.NewMock()
+	r.clock = clk
+
+	checked := make(chan struct{}, 1)
+	r.onCheck = func() { checked <- struct{}{} }
+
+	step := func() {
+		t.Helper()
+		clk.Add(r.checkInterval())
+		select {
+		case <-checked:
+		case <-time.After(time.Second):
+			t.Fatal("no check")
+		}
 	}
 
-	require.NoError(t, r.SetBatteryPower(-2000))
-	require.Eventually(t, func() bool { return count() >= 3 }, time.Second, time.Millisecond)
+	return r, rec, clk, step
+}
 
-	// a new setpoint replaces the refreshed one
-	require.NoError(t, r.SetBatteryPower(1000))
-	n := count()
-	require.Eventually(t, func() bool { return count() >= n+2 }, time.Second, time.Millisecond)
+// TestBatteryPowerConfirm guards C1 (Timo 29.11.): the setpoint holds only while the control cycle confirms it
+func TestBatteryPowerConfirm(t *testing.T) {
+	t.Run("confirmation in time holds and refreshes", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, time.Minute, 2*time.Minute)
 
-	mu.Lock()
-	require.Equal(t, 1000.0, writes[len(writes)-1])
-	mu.Unlock()
+		require.NoError(t, r.SetBatteryPower(-2000))
 
-	// a mode ends the refresh
-	r.Stop()
-	n = count()
-	time.Sleep(50 * time.Millisecond)
-	require.Equal(t, n, count())
+		// a cycle every 30s confirms, the unchanged setpoint is rewritten every minute only
+		for range 10 {
+			step()
+			require.NoError(t, r.SetBatteryPower(-2000))
+		}
+
+		writes, normals := rec.counts()
+		require.Equal(t, 1+5, writes)
+		require.Zero(t, normals)
+	})
+
+	t.Run("cycle hangs: refresh stops, normal hands back", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, time.Minute, 2*time.Minute)
+
+		require.NoError(t, r.SetBatteryPower(-2000))
+
+		// 2 min without confirmation still hold, refreshed at 1 and 2 min
+		for range 4 {
+			step()
+		}
+		writes, normals := rec.counts()
+		require.Equal(t, 3, writes)
+		require.Zero(t, normals)
+
+		// after 2.5 min: expired, normal written, no refresh
+		step()
+		writes, normals = rec.counts()
+		require.Equal(t, 3, writes)
+		require.Equal(t, 1, normals)
+
+		// nothing runs any more
+		r.mu.Lock()
+		require.Nil(t, r.cancel)
+		require.False(t, r.active)
+		r.mu.Unlock()
+
+		// the cycle recovers: the same setpoint is written again
+		require.NoError(t, r.SetBatteryPower(-2000))
+		writes, _ = rec.counts()
+		require.Equal(t, 4, writes)
+	})
+
+	t.Run("without refresh the setpoint expires too", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, 0, 2*time.Minute)
+
+		require.NoError(t, r.SetBatteryPower(3000))
+		for range 4 {
+			step()
+		}
+		writes, normals := rec.counts()
+		require.Equal(t, 1, writes)
+		require.Zero(t, normals)
+
+		step()
+		_, normals = rec.counts()
+		require.Equal(t, 1, normals)
+	})
+
+	t.Run("normal is retried until it succeeds", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, time.Minute, 2*time.Minute)
+		rec.normErr = []error{errors.New("timeout"), errors.New("timeout")}
+
+		require.NoError(t, r.SetBatteryPower(-2000))
+		for range 7 {
+			step()
+		}
+		writes, normals := rec.counts()
+		require.Equal(t, 3, writes) // no refresh after expiry
+		require.Equal(t, 1, normals)
+	})
+
+	t.Run("failed write hands back", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, time.Minute, 2*time.Minute)
+		rec.setErr = errors.New("timeout")
+
+		require.Error(t, r.SetBatteryPower(-2000))
+		step()
+		_, normals := rec.counts()
+		require.Equal(t, 1, normals)
+	})
+
+	t.Run("a new setpoint is written, a mode stops", func(t *testing.T) {
+		r, rec, clk, _ := newTestRefresher(t, time.Minute, 2*time.Minute)
+
+		require.NoError(t, r.SetBatteryPower(-2000))
+		require.NoError(t, r.SetBatteryPower(1000))
+		writes, _ := rec.counts()
+		require.Equal(t, 2, writes)
+
+		r.Stop()
+		clk.Add(10 * time.Minute)
+		time.Sleep(10 * time.Millisecond)
+		writes, normals := rec.counts()
+		require.Equal(t, 2, writes)
+		require.Zero(t, normals)
+	})
 }

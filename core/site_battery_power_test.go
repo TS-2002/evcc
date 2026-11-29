@@ -138,25 +138,28 @@ func TestBatteryGridChargePowerWrites(t *testing.T) {
 		siteState:     siteState{battery: types.BatteryState{Power: -3000}},
 	}
 
-	// unchanged setpoint: written once
-	batPow.EXPECT().SetBatteryPower(-5000.0).Times(1)
+	// unchanged setpoint: set each cycle, which confirms it; the meter writes it once (TestBatteryPowerConfirm)
+	batPow.EXPECT().SetBatteryPower(-5000.0).Times(3)
 	for range 3 {
 		site.updateBatteryMode(true, false, api.Rate{})
 	}
 
-	// change below the deadband: not written
+	// change below the deadband: the held setpoint is confirmed, not the new one
 	circuitPower = 8030 // headroom 4970
+	batPow.EXPECT().SetBatteryPower(-5000.0).Times(1)
 	site.updateBatteryMode(true, false, api.Rate{})
+	assert.Equal(t, -5000.0, site.batteryPowerWritten["bat"].power)
 
 	// change above the deadband: written
 	circuitPower = 11000 // headroom 2000
 	batPow.EXPECT().SetBatteryPower(-2000.0).Times(1)
 	site.updateBatteryMode(true, false, api.Rate{})
 
-	// unchanged for longer: not written again, refreshing before the device falls back is the meter's job
+	// unchanged for longer: confirmed each cycle, refreshing before the device falls back is the meter's job
 	w := site.batteryPowerWritten["bat"]
 	w.at = w.at.Add(-time.Hour)
 	site.batteryPowerWritten["bat"] = w
+	batPow.EXPECT().SetBatteryPower(-2000.0).Times(1)
 	site.updateBatteryMode(true, false, api.Rate{})
 
 	ctrl.Finish()
@@ -238,6 +241,7 @@ func TestBatteryGridChargePowerRiseSlow(t *testing.T) {
 	gomock.InOrder(
 		batPow.EXPECT().SetBatteryPower(-5000.0),
 		batPow.EXPECT().SetBatteryPower(-2000.0),
+		batPow.EXPECT().SetBatteryPower(-2000.0), // confirmed, stays
 		batPow.EXPECT().SetBatteryPower(-5000.0),
 	)
 

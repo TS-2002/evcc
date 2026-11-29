@@ -111,7 +111,7 @@ func TestBatteryMixedGridChargeGateStops(t *testing.T) {
 	modeBat, modeCon := modeBattery(ctrl, 4000)
 
 	powCon.EXPECT().SetBatteryMode(api.BatteryNormal)
-	batPow.EXPECT().SetBatteryPower(-3000.0)
+	batPow.EXPECT().SetBatteryPower(-3000.0).Times(2) // written, then confirmed
 	modeCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
 
 	site := &Site{
@@ -130,7 +130,7 @@ func TestBatteryMixedGridChargeGateStops(t *testing.T) {
 	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
 	assert.True(t, site.batteryModeOnlyStopped)
 
-	// next cycle: stays stopped while the headroom does not fit, nothing written again
+	// next cycle: stays stopped while the headroom does not fit, the setpoint is only confirmed
 	require.NoError(t, c.Update(nil))
 	site.updateBatteryMode(true, false, api.Rate{})
 	assert.True(t, site.batteryModeOnlyStopped)

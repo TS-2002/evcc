@@ -216,8 +216,10 @@ func (site *Site) writeBatteryPower(name string, bpc api.BatteryPowerController,
 		site.batteryPowerWritten = make(map[string]batteryPowerSetpoint)
 	}
 
+	// within the deadband the cycle confirms the held setpoint, the meter does not write it again. Without
+	// confirmation the setpoint expires in the meter (batterypowertimeout) and the battery falls back to normal.
 	if last, ok := site.batteryPowerWritten[name]; ok && math.Abs(last.power-power) < batteryPowerDeadband {
-		return false, nil
+		return false, bpc.SetBatteryPower(last.power)
 	}
 
 	if err := bpc.SetBatteryPower(power); err != nil {

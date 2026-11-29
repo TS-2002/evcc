@@ -117,11 +117,19 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 			yield := site.batteryChargeMeasured(site.batteriesPower(power))
 			site.batteryModeOnlyStopped = site.batteryChargeExceedsCircuit(modeOnly, charging, yield)
 
-			// per device, a stop or a hold of them alone leaves the site mode in charge
+			// per device, a stop or a hold of them alone leaves the site mode in charge. Stopped they hold: in
+			// self-consumption they would discharge into the grid charging of the power controlled batteries.
 			site.batteryModeOnlyMode = api.BatteryCharge
 			if site.batteryModeOnlyStopped {
-				site.batteryModeOnlyMode = api.BatteryNormal
+				site.batteryModeOnlyMode = api.BatteryHoldDischarge
 			}
+		}
+
+		// while a battery with modes charges, the power controlled ones charge less but never discharge into it.
+		// Overload beyond what they give up stops the battery with modes instead.
+		modeCharging := site.batteryModeOnlyMode == api.BatteryCharge
+		for _, b := range modeOnly {
+			modeCharging = modeCharging || site.batteryModeApplied[b.name] == api.BatteryCharge
 		}
 
 		if len(power) > 0 {
@@ -134,6 +142,9 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 				// once: noise never adds headroom, and what caution leaves unused the slot budget catches up.
 				if prev != nil {
 					hi = min(hi, *prev)
+				}
+				if modeCharging && len(modeOnly) > 0 {
+					lo, hi = max(lo, 0), max(hi, 0)
 				}
 				lo = min(lo, hi)
 
@@ -303,9 +314,6 @@ func (site *Site) batterySuggestionMode() (api.BatteryMode, bool) {
 // measured charging (W) that power controlled batteries give up for them.
 func (site *Site) batteryChargeExceedsCircuit(bb []batteryLimits, charging bool, yield float64) bool {
 	c := site.batteryCircuit()
-	if c == nil {
-		return false
-	}
 
 	phases := site.batteryPhaseCount()
 	yieldCurrent := grid.PowerToCurrent(yield, phases)
@@ -321,6 +329,17 @@ func (site *Site) batteryChargeExceedsCircuit(bb []batteryLimits, charging bool,
 		return true
 	}
 
+	// the slot budget, like the circuit: stop when over it by more than the yield
+	budget, hasBudget := site.gridImportBudget()
+	gridPower := site.state().gridPower - yield
+	if hasBudget && charging && gridPower > budget {
+		if charge := -site.batteriesPower(bb); charge > 0 {
+			site.batteryChargeStopPower = charge
+		}
+		site.log.DEBUG.Printf("battery mode: import budget exceeded (%.0fW/%.0fW), no charging, stopped at %.0fW", gridPower, budget, site.batteryChargeStopPower)
+		return true
+	}
+
 	if charging {
 		return false
 	}
@@ -330,6 +349,15 @@ func (site *Site) batteryChargeExceedsCircuit(bb []batteryLimits, charging bool,
 		power = site.batteryChargeStopPower
 	}
 	if power == 0 {
+		return false
+	}
+
+	if hasBudget && budget-gridPower < power {
+		site.log.DEBUG.Printf("battery mode: import budget headroom %.0fW < %.0fW, don't start charging", budget-gridPower, power)
+		return true
+	}
+
+	if c == nil {
 		return false
 	}
 

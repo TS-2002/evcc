@@ -100,7 +100,8 @@ func TestBatteryMixedGridCharge(t *testing.T) {
 }
 
 // TestBatteryMixedGridChargeGateStops guards S1: without headroom for its charge limit the battery with modes is
-// released to normal while the power controlled battery keeps charging with the headroom, the site stays in charge
+// held while the power controlled battery keeps charging with the headroom, the site stays in charge. Normal would
+// discharge it into that grid charging (C2).
 func TestBatteryMixedGridChargeGateStops(t *testing.T) {
 	ctrl := gomock.NewController(t)
 
@@ -111,7 +112,7 @@ func TestBatteryMixedGridChargeGateStops(t *testing.T) {
 
 	powCon.EXPECT().SetBatteryMode(api.BatteryNormal)
 	batPow.EXPECT().SetBatteryPower(-3000.0)
-	modeCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	modeCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
 
 	site := &Site{
 		log: util.NewLogger("foo"),
@@ -412,4 +413,89 @@ func TestBatteryMixedRestartYields(t *testing.T) {
 	assert.False(t, site.batteryModeOnlyStopped)
 
 	ctrl.Finish()
+}
+
+// TestBatteryMixedBudgetNoShift guards C2: a battery with modes charging over the slot budget is stopped and held,
+// the power controlled battery does not discharge into it. 5 kW budget, 1 kW house, 5 kW charging: hi would be
+// 5000 - 6000 = -1 kW.
+func TestBatteryMixedBudgetNoShift(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	powBat, powCon, batPow := powerBattery(ctrl)
+	modeBat, modeCon := modeBattery(ctrl, 5000)
+
+	powCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	batPow.EXPECT().SetBatteryPower(0.0)
+	modeCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
+
+	site := &Site{
+		log: util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{
+			config.NewStaticDevice(config.Named{Name: "power"}, powBat),
+			config.NewStaticDevice(config.Named{Name: "mode"}, modeBat),
+		},
+		batteryMode:        api.BatteryCharge,
+		batteryModeApplied: map[string]api.BatteryMode{"mode": api.BatteryCharge},
+		gridImportLimit:    5000,
+		metersValid:        true,
+		siteState: siteState{gridPower: 6000, battery: types.BatteryState{
+			Power: -5000, Devices: []types.Measurement{{}, {Power: -5000}},
+		}},
+	}
+
+	site.updateBatteryMode(true, false, api.Rate{})
+	assert.True(t, site.batteryModeOnlyStopped)
+	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
+
+	ctrl.Finish()
+}
+
+// TestBatteryMixedOverloadNoShift guards C2 at the circuit: an overload the power controlled battery cannot take
+// by charging less stops the battery with modes, the power controlled one goes to 0 W instead of discharging into
+// it. 14 kW over 10 kW, 3 kW of it the power controlled battery's charging.
+func TestBatteryMixedOverloadNoShift(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		circuit float64
+		stopped bool
+		expect  float64 // setpoint written, positive discharges
+	}{
+		{"overload within yield keeps charging", 11000, false, -2000},
+		{"overload beyond yield stops, no discharge", 14000, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+
+			c := meteredCircuit(t, ctrl, tc.circuit)
+
+			powBat, powCon, batPow := powerBattery(ctrl)
+			modeBat, modeCon := modeBattery(ctrl, 4000)
+
+			powCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+			batPow.EXPECT().SetBatteryPower(tc.expect)
+			if tc.stopped {
+				modeCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
+			}
+
+			site := &Site{
+				log: util.NewLogger("foo"),
+				batteryMeters: []config.Device[api.Meter]{
+					config.NewStaticDevice(config.Named{Name: "power"}, powBat),
+					config.NewStaticDevice(config.Named{Name: "mode"}, modeBat),
+				},
+				batteryMode:        api.BatteryCharge,
+				batteryModeApplied: map[string]api.BatteryMode{"mode": api.BatteryCharge},
+				circuit:            c,
+				metersValid:        true,
+				siteState: siteState{battery: types.BatteryState{
+					Power: -7000, Devices: []types.Measurement{{Power: -3000}, {Power: -4000}},
+				}},
+			}
+
+			site.updateBatteryMode(true, false, api.Rate{})
+			assert.Equal(t, tc.stopped, site.batteryModeOnlyStopped)
+
+			ctrl.Finish()
+		})
+	}
 }

@@ -52,6 +52,8 @@ func (r *batteryPowerRefresher) SetBatteryPower(power float64) error {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
+				// the write runs under the lock on purpose: after Stop no refresh in flight may write the old
+				// setpoint behind the mode. Stop waits for at most one write (Modbus timeout).
 				r.mu.Lock()
 				// a new setpoint or a mode may have stopped us while we waited for the lock
 				if ctx.Err() == nil {

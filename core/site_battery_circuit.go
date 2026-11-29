@@ -112,15 +112,16 @@ func circuitBlind(c api.Circuit) bool {
 	return false
 }
 
-// circuitOverLimit returns the first metered circuit of the chain that is over its power or current limit by more
-// than the yield, the charging that power controlled batteries give up
+// circuitOverLimit returns the first metered circuit of the chain that is over its import limit (incl. HEMS, grid
+// import limit and slot budget) or current limit by more than the yield, the charging that power controlled
+// batteries give up
 func circuitOverLimit(c api.Circuit, yieldPower, yieldCurrent float64) (api.Circuit, bool) {
 	for ; c != nil; c = c.GetParent() {
 		if !c.HasMeter() {
 			continue
 		}
 
-		maxPower, power := c.GetMaxPower(), c.GetChargePower()-yieldPower
+		maxPower, power := c.ImportLimit(), c.GetChargePower()-yieldPower
 		maxCurrent, current := c.GetMaxCurrent(), c.GetMaxPhaseCurrent()-yieldCurrent
 		if maxPower > 0 && power > maxPower || maxCurrent > 0 && current > maxCurrent {
 			return c, true

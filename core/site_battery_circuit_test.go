@@ -90,7 +90,7 @@ func TestBatteryMixedGridCharge(t *testing.T) {
 		siteState:   siteState{battery: types.BatteryState{Devices: []types.Measurement{{}, {}}}},
 	}
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
 
 	// together they reserved the headroom
@@ -126,13 +126,13 @@ func TestBatteryMixedGridChargeGateStops(t *testing.T) {
 		siteState:   siteState{battery: types.BatteryState{Devices: []types.Measurement{{}, {}}}},
 	}
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
 	assert.True(t, site.batteryModeOnlyStopped)
 
 	// next cycle: stays stopped while the headroom does not fit, the setpoint is only confirmed
 	require.NoError(t, c.Update(nil))
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.True(t, site.batteryModeOnlyStopped)
 
 	ctrl.Finish()
@@ -164,7 +164,7 @@ func TestBatteryMixedExternalPower(t *testing.T) {
 	p := 2000.0
 	require.NoError(t, site.SetBatteryPowerExternal(&p))
 
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
 
 	ctrl.Finish()
@@ -197,7 +197,7 @@ func TestBatteryHeldShareMovesOn(t *testing.T) {
 	}
 
 	// 10 kW summed limit without circuit, the empty battery is capped at its own 6 kW
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	ctrl.Finish()
 }
@@ -222,7 +222,7 @@ func TestBatteryCircuitConfigured(t *testing.T) {
 		metersValid:       true,
 	}
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	ctrl.Finish()
 }
@@ -252,7 +252,7 @@ func TestBatteryBlindParentReleases(t *testing.T) {
 		metersValid:       true,
 	}
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, api.BatteryNormal, site.GetBatteryMode())
 
 	ctrl.Finish()
@@ -298,7 +298,7 @@ func TestBatteryPhasesSinglePhase(t *testing.T) {
 			metersValid:   true,
 		}
 
-		site.updateBatteryMode(true, false, api.Rate{})
+		site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 		ctrl.Finish()
 	}
@@ -409,7 +409,7 @@ func TestBatteryMixedRestartYields(t *testing.T) {
 		siteState:              siteState{battery: types.BatteryState{Devices: []types.Measurement{{Power: -5000}, {}}}},
 	}
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.False(t, site.batteryModeOnlyStopped)
 
 	ctrl.Finish()
@@ -436,14 +436,14 @@ func TestBatteryMixedBudgetNoShift(t *testing.T) {
 		},
 		batteryMode:        api.BatteryCharge,
 		batteryModeApplied: map[string]api.BatteryMode{"mode": api.BatteryCharge},
-		gridImportLimit:    5000,
 		metersValid:        true,
 		siteState: siteState{gridPower: 6000, battery: types.BatteryState{
 			Power: -5000, Devices: []types.Measurement{{}, {Power: -5000}},
 		}},
 	}
+	withGridImportLimit(t, site, meteredCircuit(t, ctrl, 6000), 5000)
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.True(t, site.batteryModeOnlyStopped)
 	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
 
@@ -492,7 +492,7 @@ func TestBatteryMixedOverloadNoShift(t *testing.T) {
 				}},
 			}
 
-			site.updateBatteryMode(true, false, api.Rate{})
+			site.updateBatteryMode(true, false, api.Rate{}, 0)
 			assert.Equal(t, tc.stopped, site.batteryModeOnlyStopped)
 
 			ctrl.Finish()

@@ -58,8 +58,10 @@ const (
 	BufferStartSoc             = "bufferStartSoc"
 
 	// grid settings
-	GridExportLimit = "gridExportLimit"
-	GridImportLimit = "gridImportLimit"
+	GridExportLimit           = "gridExportLimit"
+	GridImportLimit           = "gridImportLimit"
+	GridImportLimitValidUntil = "gridImportLimitValidUntil"
+	GridImportBudget          = "gridImportBudget"
 
 	// forecast settings
 	SolarAdjusted     = "solarAdjusted"

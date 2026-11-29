@@ -117,8 +117,16 @@ components:
           description: Static grid export power limit in W used as optimizer constraint, 0 = disabled. An active HEMS curtailment takes precedence.
           type: number
         gridImportLimit:
-          description: Grid import limit as 15-min average in W for battery grid charging, 0 = disabled.
+          description: Grid import limit as 15-min average in W, lowers the root circuit's limit for loadpoints and batteries, 0 = none. Not persisted.
           type: number
+        gridImportLimitValidUntil:
+          description: End of the grid import limit, null without one.
+          type: string
+          nullable: true
+        gridImportBudget:
+          description: Grid import power in W the running slot still allows to keep its average at the grid import limit, null without limit.
+          type: number
+          nullable: true
         batteryPowerExternal:
           description: External battery power setpoint in W, positive discharges, null without one. Resets after 60 s.
           type: number

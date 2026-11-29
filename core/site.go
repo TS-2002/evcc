@@ -95,8 +95,9 @@ type Site struct {
 	batteryGridDischarge      bool     // allow battery discharge to grid (experimental)
 
 	// grid settings
-	gridExportLimit float64 // static grid export power limit in W, 0 = disabled
-	gridImportLimit float64 // grid import limit as 15-min average for battery grid charging in W, 0 = disabled
+	gridExportLimit    float64         // static grid export power limit in W, 0 = disabled
+	gridImportLimit    gridImportLimit // grid import limit as 15-min average with its end, not persisted
+	circuitOnGridMeter bool            // the root circuit is metered by the grid meter, required for the grid import limit
 
 	// forecast settings
 	solarAdjusted bool // adjust solar forecast to real production data
@@ -131,6 +132,14 @@ type Site struct {
 	batteryModeOnlyStopped   bool                            // Batteries without power setpoint stopped grid charging, mixed with power controlled ones
 	batteryModeOnlyMode      api.BatteryMode                 // Mode of batteries without power setpoint mixed with power controlled ones, unknown = site mode
 	batteryCircuitRef        api.Circuit                     // Circuit the controllable batteries sit in, nil = root circuit
+	batteryPowerOverride     bool                            // Power controlled batteries run in power control outside grid charging (peak cover, discharge lock)
+	batteryPeakCover         bool                            // Power controlled batteries cover the import over the grid import limit
+	batteryPeakIdle          int                             // Cycles the peak cover has not discharged
+	batteryLockRequested     bool                            // The discharge lock is required this cycle (batteryDischargeControl, fast charging while grid discharge)
+	batteryModeReleased      bool                            // Nothing beyond normal is required this cycle
+	batteryLockCycles        int                             // Cycles the discharge lock still holds after its trigger ended
+	batteryLockPrev          *float64                        // House load to cover computed in the previous cycle
+	batteryDischargeLast     float64                         // Discharge of the controllable batteries measured last, W
 	batteryPhases            map[string]int                  // Phases per controllable battery
 
 	optimizer optimizerState // optimizer runs, cached results and suggestions
@@ -297,6 +306,9 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 			site.collectors[site.Meters.GridMeterRef] = me
 		}
 	}
+
+	// the grid import limit acts on the root circuit, its budget comes from the grid meter
+	site.configureGridImportLimit()
 
 	// multiple pv
 	for _, ref := range site.Meters.PVMetersRef {
@@ -518,11 +530,6 @@ func (site *Site) restoreSettings() error {
 	}
 	if v, err := settings.Float(keys.GridExportLimit); err == nil {
 		if err := site.SetGridExportLimit(v); err != nil {
-			return err
-		}
-	}
-	if v, err := settings.Float(keys.GridImportLimit); err == nil {
-		if err := site.SetGridImportLimit(v); err != nil {
 			return err
 		}
 	}
@@ -1399,6 +1406,7 @@ func (site *Site) update(lp updater) {
 
 	site.updateCircuits()
 	site.applyHemsLimits()
+	site.publishGridImportLimit()
 
 	state, err := site.updateMeters()
 	site.metersValid = err == nil
@@ -1430,7 +1438,7 @@ func (site *Site) update(lp updater) {
 	site.publish(keys.BatteryGridDischargeActive, batteryGridDischargeActive)
 
 	// the battery has priority: it reserves its grant in the circuit, loadpoints are offered the rest
-	site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
+	site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate, totalChargePower)
 
 	if err == nil {
 		site.updatePower(lp, state, totalChargePower, consumption, feedin)
@@ -1539,7 +1547,7 @@ func (site *Site) prepare() {
 	site.publish(keys.SolarAdjusted, site.solarAdjusted)
 	site.publish(keys.ResidualPower, site.GetResidualPower())
 	site.publish(keys.GridExportLimit, site.GetGridExportLimit())
-	site.publish(keys.GridImportLimit, site.GetGridImportLimit())
+	site.publishGridImportLimit()
 	site.publish(keys.ProfilePercentile, site.GetProfilePercentile())
 	site.publish(keys.OptimizerRiskProfile, site.GetOptimizerRiskProfile())
 	site.publish(keys.SmartCostAvailable, site.isDynamicTariff(api.TariffUsagePlanner))

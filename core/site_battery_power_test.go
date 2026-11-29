@@ -12,6 +12,7 @@ import (
 	"github.com/evcc-io/evcc/util/config"
 	"github.com/evcc-io/evcc/util/grid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
 
@@ -57,11 +58,23 @@ func powerCircuitFunc(ctrl *gomock.Controller, power func() float64) *api.MockCi
 	c.EXPECT().ValidateSignedCurrent(gomock.Any(), gomock.Any()).DoAndReturn(func(_, new float64) float64 { return new }).AnyTimes()
 	c.EXPECT().Blind().DoAndReturn(func() bool { return power() >= math.MaxFloat64/2 }).AnyTimes()
 	c.EXPECT().Reserve(gomock.Any(), gomock.Any()).AnyTimes()
+	c.EXPECT().SetBatteryDischarge(gomock.Any(), gomock.Any()).AnyTimes()
 	return c
 }
 
-// TestBatteryGridChargePower guards that a power controlled battery takes exactly the headroom of the circuit
-// and the slot's import budget, down to 0 W and to discharging, and is released to normal only when blind
+// withGridImportLimit attaches the grid import limit to the root circuit, metered by the grid meter, for an hour
+func withGridImportLimit(t *testing.T, site *Site, c api.Circuit, power float64) {
+	t.Helper()
+
+	site.circuit = c
+	site.circuitOnGridMeter = true
+	c.SetImportLimiter(gridImportTarget{site}, gridImportSlotBudget{site})
+	require.NoError(t, site.SetGridImportLimit(power, time.Now().Add(time.Hour)))
+}
+
+// TestBatteryGridChargePower guards that a power controlled battery takes exactly the headroom of the circuit,
+// whose import limit includes the grid import limit, down to 0 W and to discharging, and is released to normal only
+// when blind
 func TestBatteryGridChargePower(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -76,8 +89,9 @@ func TestBatteryGridChargePower(t *testing.T) {
 		{"no headroom holds 0 W", 13000, 0, 13000, false, 0},
 		{"overloaded circuit discharges", 15000, 0, 15000, false, 2000},
 		{"discharge limited", 30000, 0, 30000, false, 3000},
-		{"import limit without circuit", 0, 5000, 6000, false, -2000},
-		{"circuit tighter than import limit", 9500, 8000, 6000, false, -3500},
+		{"import limit on the root circuit", 6000, 5000, 6000, false, -2000},
+		{"import limit tighter than the circuit", 6000, 7000, 6000, false, -4000},
+		{"import limit exceeded discharges", 9000, 5000, 9000, false, 1000},
 		{"blind circuit releases", math.MaxFloat64, 0, 0, false, math.NaN()},
 		{"meter error releases", 8000, 0, 8000, true, math.NaN()},
 	} {
@@ -87,15 +101,17 @@ func TestBatteryGridChargePower(t *testing.T) {
 			bat, batCon, batPow := powerBattery(ctrl)
 
 			site := &Site{
-				log:             util.NewLogger("foo"),
-				batteryMeters:   []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
-				batteryMode:     api.BatteryNormal,
-				gridImportLimit: tc.importLimit,
-				metersValid:     !tc.invalid,
-				siteState:       siteState{gridPower: tc.gridPower, battery: types.BatteryState{Power: -3000}},
+				log:           util.NewLogger("foo"),
+				batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+				batteryMode:   api.BatteryNormal,
+				metersValid:   !tc.invalid,
+				siteState:     siteState{gridPower: tc.gridPower, battery: types.BatteryState{Power: -3000}},
 			}
 
-			if tc.circuitPower != 0 {
+			switch {
+			case tc.importLimit > 0:
+				withGridImportLimit(t, site, meteredCircuit(t, ctrl, tc.circuitPower), tc.importLimit)
+			case tc.circuitPower != 0:
 				site.circuit = powerCircuit(ctrl, tc.circuitPower)
 			}
 
@@ -105,7 +121,7 @@ func TestBatteryGridChargePower(t *testing.T) {
 				batPow.EXPECT().SetBatteryPower(tc.expect)
 			}
 
-			site.updateBatteryMode(true, false, api.Rate{})
+			site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 			if math.IsNaN(tc.expect) {
 				assert.Equal(t, api.BatteryNormal, site.GetBatteryMode())
@@ -141,26 +157,26 @@ func TestBatteryGridChargePowerWrites(t *testing.T) {
 	// unchanged setpoint: set each cycle, which confirms it; the meter writes it once (TestBatteryPowerConfirm)
 	batPow.EXPECT().SetBatteryPower(-5000.0).Times(3)
 	for range 3 {
-		site.updateBatteryMode(true, false, api.Rate{})
+		site.updateBatteryMode(true, false, api.Rate{}, 0)
 	}
 
 	// change below the deadband: the held setpoint is confirmed, not the new one
 	circuitPower = 8030 // headroom 4970
 	batPow.EXPECT().SetBatteryPower(-5000.0).Times(1)
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, -5000.0, site.batteryPowerWritten["bat"].power)
 
 	// change above the deadband: written
 	circuitPower = 11000 // headroom 2000
 	batPow.EXPECT().SetBatteryPower(-2000.0).Times(1)
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	// unchanged for longer: confirmed each cycle, refreshing before the device falls back is the meter's job
 	w := site.batteryPowerWritten["bat"]
 	w.at = w.at.Add(-time.Hour)
 	site.batteryPowerWritten["bat"] = w
 	batPow.EXPECT().SetBatteryPower(-2000.0).Times(1)
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	ctrl.Finish()
 }
@@ -190,16 +206,16 @@ func TestBatteryPowerExpiredReenters(t *testing.T) {
 		batPow.EXPECT().SetBatteryPower(-5000.0),
 	)
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	// expired: forgotten, the cycle goes on
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	_, held := site.batteryPowerWritten["bat"]
 	assert.False(t, held)
 	assert.Equal(t, api.BatteryUnknown, site.batteryModeApplied["bat"])
 
 	// entered anew
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, -5000.0, site.batteryPowerWritten["bat"].power)
 	assert.Equal(t, api.BatteryCharge, site.batteryModeApplied["bat"])
 
@@ -253,7 +269,7 @@ func TestBatteryGridChargePowerReadFailed(t *testing.T) {
 		siteState:     siteState{batteryFailed: true},
 	}
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, api.BatteryNormal, site.GetBatteryMode())
 
 	ctrl.Finish()
@@ -286,16 +302,16 @@ func TestBatteryGridChargePowerRiseSlow(t *testing.T) {
 		batPow.EXPECT().SetBatteryPower(-5000.0),
 	)
 
-	site.updateBatteryMode(true, false, api.Rate{}) // 5000
+	site.updateBatteryMode(true, false, api.Rate{}, 0) // 5000
 
 	circuitPower = 11000 // headroom 2000: falls at once
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	circuitPower = 8000 // headroom 5000 once: stays at 2000
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	// headroom 5000 again: rises
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	ctrl.Finish()
 }
@@ -351,12 +367,12 @@ func TestBatteryExternalPower(t *testing.T) {
 
 	discharge := 1500.0
 	assert.NoError(t, site.SetBatteryPowerExternal(&discharge))
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
 
 	charge := -7000.0
 	assert.NoError(t, site.SetBatteryPowerExternal(&charge))
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 
 	// an external mode replaces the setpoint
 	assert.NoError(t, site.SetBatteryModeExternal(api.BatteryCharge))
@@ -364,7 +380,7 @@ func TestBatteryExternalPower(t *testing.T) {
 
 	// releasing returns to normal
 	assert.NoError(t, site.SetBatteryPowerExternal(nil))
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 	assert.Equal(t, api.BatteryNormal, site.GetBatteryMode())
 
 	ctrl.Finish()
@@ -448,7 +464,7 @@ func TestBatteryReservesCircuit(t *testing.T) {
 		metersValid:   true,
 	}
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	// car regulated after the battery in the same cycle
 	assert.Equal(t, 3000.0, c.ValidatePower(0, 11000))
@@ -495,7 +511,7 @@ func TestBatteryHeldReservesNothing(t *testing.T) {
 		siteState:     siteState{battery: types.BatteryState{Devices: []types.Measurement{batteryMeasurement(95, 10, 90)}}},
 	}
 
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	// car is offered the full headroom
 	assert.Equal(t, 8000.0, c.ValidatePower(0, 11000))
@@ -530,7 +546,7 @@ func TestBatteryExternalDischargeExportLimit(t *testing.T) {
 
 	discharge := 5000.0
 	assert.NoError(t, site.SetBatteryPowerExternal(&discharge))
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 
 	ctrl.Finish()
 }
@@ -573,7 +589,7 @@ func TestBatteryExternalDischargeFuseExport(t *testing.T) {
 
 	discharge := 5000.0
 	assert.NoError(t, site.SetBatteryPowerExternal(&discharge))
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 
 	ctrl.Finish()
 }
@@ -644,12 +660,12 @@ func TestBatteryReservesOnRaiseOnly(t *testing.T) {
 
 	// cycle 1: setpoint raised to 5 kW, the step is reserved
 	assert.NoError(t, c.Update(nil))
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, 3000.0, c.ValidatePower(0, 11000))
 
 	// cycle 2: unchanged setpoint, the meter shows the battery takes nothing, nothing reserved
 	assert.NoError(t, c.Update(nil))
-	site.updateBatteryMode(true, false, api.Rate{})
+	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, 8000.0, c.ValidatePower(0, 11000))
 
 	ctrl.Finish()
@@ -682,13 +698,13 @@ func TestBatteryReservesStepOnly(t *testing.T) {
 	setpoint := -4000.0
 	assert.NoError(t, site.SetBatteryPowerExternal(&setpoint))
 	assert.NoError(t, c.Update(nil))
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 
 	// raise by 100 W
 	setpoint = -4100.0
 	assert.NoError(t, site.SetBatteryPowerExternal(&setpoint))
 	assert.NoError(t, c.Update(nil))
-	site.updateBatteryMode(false, false, api.Rate{})
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
 
 	assert.Equal(t, 7900.0, c.ValidatePower(0, 11000))
 

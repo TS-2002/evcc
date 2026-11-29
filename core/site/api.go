@@ -2,6 +2,7 @@ package site
 
 import (
 	"iter"
+	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/loadpoint"
@@ -92,12 +93,14 @@ type API interface {
 	SetResidualPower(float64) error
 	GetGridExportLimit() float64
 	SetGridExportLimit(float64) error
-	GetGridImportLimit() float64
+	// GetGridImportLimit returns the active grid import limit in W as 15-min average and its end, 0 without one
+	GetGridImportLimit() (float64, time.Time)
 	// GetBatteryPowerExternal returns the external battery power setpoint in W, positive discharges, nil without one
 	GetBatteryPowerExternal() *float64
 	// SetBatteryPowerExternal sets the external battery power setpoint in W, positive discharges, nil releases it
 	SetBatteryPowerExternal(*float64) error
-	SetGridImportLimit(float64) error
+	// SetGridImportLimit sets the grid import limit in W until validUntil, at most 24 h ahead, 0 clears it
+	SetGridImportLimit(power float64, validUntil time.Time) error
 	GetProfilePercentile() *float64
 	SetProfilePercentile(*float64) error
 

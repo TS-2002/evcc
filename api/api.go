@@ -7,7 +7,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryPowerController,BatterySocLimiter,Circuit,Dimmer,HEMS,Tariff
+//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryPowerController,BatterySocLimiter,Circuit,ConsumptionLimiter,Dimmer,HEMS,Tariff
 
 // Meter provides total active power in W
 type Meter interface {
@@ -325,6 +325,23 @@ type Circuit interface {
 	// loadpoints in the same cycle reserve (batteries); loadpoints do not, only one is regulated per cycle and
 	// Validate is also used for checks.
 	Reserve(power, current float64)
+	// SetImportLimiter attaches the grid import limit (target, lowers planning and load management) and its slot
+	// budget (load management only). Valid on the root circuit only, as the peak limiter of evcc-io/evcc#35251.
+	SetImportLimiter(target, budget ConsumptionLimiter)
+	// ImportLimit returns the load management limit: max power, lowered by HEMS, the grid import limit and its slot
+	// budget, 0 = none. All Validate* use it.
+	ImportLimit() float64
+	// SetBatteryDischarge records the measured discharge (W, A, positive) of the controllable batteries in this
+	// circuit, in any mode. It relieves the import limit, never the fuse: a battery can stop any moment, loadpoints are
+	// never offered headroom over max power or max current that only its discharge makes. Parents record it as
+	// well, Update clears it.
+	SetBatteryDischarge(power, current float64)
+}
+
+// ConsumptionLimiter limits the consumption of the root circuit, as in evcc-io/evcc#35251
+type ConsumptionLimiter interface {
+	// MaxConsumptionPower returns the active limit in W, nil = no statement, 0 = no limit
+	MaxConsumptionPower() *float64
 }
 
 // HEMS exposes the runtime state of the home energy management system.

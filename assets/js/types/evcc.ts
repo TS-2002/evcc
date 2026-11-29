@@ -255,8 +255,12 @@ export interface State {
   residualPower?: number;
   /** Static grid export power limit in W used as optimizer constraint, 0 = disabled. An active HEMS curtailment takes precedence. */
   gridExportLimit?: number;
-  /** Grid import limit as 15-min average in W for battery grid charging, 0 = disabled. */
+  /** Grid import limit as 15-min average in W, lowers the root circuit's limit for loadpoints and batteries, 0 = none. Not persisted. */
   gridImportLimit?: number;
+  /** End of the grid import limit, null without one. */
+  gridImportLimitValidUntil?: string | null;
+  /** Grid import power in W the running slot still allows to keep its average at the grid import limit, null without limit. */
+  gridImportBudget?: number | null;
   /** External battery power setpoint in W, positive discharges, null without one. Resets after 60 s. */
   batteryPowerExternal?: number | null;
   /** Percentile of the historic energy profiles used for demand prediction in %, e.g. 50 = median. Null uses the average. */

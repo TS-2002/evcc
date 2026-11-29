@@ -698,3 +698,51 @@ func resetDatabase(shutdown func()) http.HandlerFunc {
 		shutdown()
 	}
 }
+
+// gridImportLimitResult is the grid import limit and its end
+type gridImportLimitResult struct {
+	Power      float64    `json:"power"`
+	ValidUntil *time.Time `json:"validUntil,omitempty"`
+}
+
+func gridImportLimitResponse(site site.API) gridImportLimitResult {
+	power, validUntil := site.GetGridImportLimit()
+	res := gridImportLimitResult{Power: power}
+	if power > 0 {
+		res.ValidUntil = &validUntil
+	}
+	return res
+}
+
+// gridImportLimitHandler sets the grid import limit until the RFC 3339 time given as until, at most 24 h ahead.
+// DELETE or 0 clears it. A missing, past or too distant end is rejected, not capped.
+func gridImportLimitHandler(site site.API) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var (
+			power      float64
+			validUntil time.Time
+			err        error
+		)
+
+		if r.Method != http.MethodDelete {
+			if power, err = parseFloat(mux.Vars(r)["value"]); err == nil && power > 0 {
+				if until := r.URL.Query().Get("until"); until == "" {
+					err = errors.New("until required")
+				} else {
+					validUntil, err = time.Parse(time.RFC3339, until)
+				}
+			}
+		}
+
+		if err == nil {
+			err = site.SetGridImportLimit(power, validUntil)
+		}
+
+		if err != nil {
+			jsonError(w, http.StatusBadRequest, err)
+			return
+		}
+
+		jsonWrite(w, gridImportLimitResponse(site))
+	}
+}

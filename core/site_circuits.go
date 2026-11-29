@@ -9,6 +9,7 @@ import (
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/evcc-io/evcc/api"
+	"github.com/evcc-io/evcc/core/guard"
 	"github.com/evcc-io/evcc/core/keys"
 	"github.com/evcc-io/evcc/hems/hems"
 	"github.com/evcc-io/evcc/util/config"
@@ -25,6 +26,8 @@ type circuitStruct struct {
 	Current    *float64 `json:"current,omitempty"`
 	MaxPower   float64  `json:"maxPower,omitempty"`
 	MaxCurrent float64  `json:"maxCurrent,omitempty"`
+
+	Guard *guard.Status `json:"guard,omitempty"` // fast guard, nil when off
 }
 
 // updateCircuits updates all circuits' power and currents
@@ -90,6 +93,7 @@ func (site *Site) publishCircuits() {
 			Power:      instance.GetChargePower(),
 			MaxPower:   instance.GetMaxPower(),
 			MaxCurrent: instance.GetMaxCurrent(),
+			Guard:      site.guardStatus(c.Config().Name),
 		}
 
 		if instance.GetMaxCurrent() > 0 {

@@ -496,6 +496,10 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 		site.batteryModeApplied = make(map[string]api.BatteryMode)
 	}
 
+	// the guard's interventions bound what the cycle writes for their hold, the guard learns what was written
+	interventions, guardEnded := site.guardInterventions()
+	defer site.reportGuard()
+
 	devices := site.state().battery.Devices
 	measurement := func(i int) types.Measurement {
 		if i < len(devices) {
@@ -529,7 +533,18 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 
 		b, isPower := limits[dev.Config().Name]
 
+		// released by the guard: no power control for its hold
+		iv := interventions[dev.Config().Name]
+		if iv != nil && iv.Normal() {
+			isPower = false
+		}
+
 		deviceMode := mode
+
+		// the guard's intervention ended: the site mode applies anew, the guard changed the device behind it
+		if deviceMode == api.BatteryUnknown && guardEnded[dev.Config().Name] {
+			deviceMode = site.batteryMode
+		}
 
 		// power control outside grid charging, the site mode applies to the batteries without power setpoint
 		if isPower && override {
@@ -539,6 +554,11 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 		// batteries without power setpoint mixed with power controlled ones, see updateBatteryMode
 		if !isPower && fromToCharge && site.batteryModeOnlyMode != api.BatteryUnknown {
 			deviceMode = site.batteryModeOnlyMode
+		}
+
+		// released by the guard: only a mode that lowers the load in its direction, else normal
+		if iv != nil && !iv.Allows(deviceMode) {
+			deviceMode = api.BatteryNormal
 		}
 
 		// hold at the soc bound of the requested mode (max soc for charge, min soc reserve for grid discharge)
@@ -595,6 +615,12 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 						return err
 					}
 					delete(site.batteryPowerWritten, name)
+				}
+
+				// the guard's setpoint is a bound for its hold: no more charging after an import, no more discharging
+				// after an export intervention
+				if iv := interventions[name]; iv != nil {
+					share = -iv.Bound(-share)
 				}
 
 				// charge setpoint before this cycle, none when entering power control

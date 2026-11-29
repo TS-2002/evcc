@@ -5506,6 +5506,56 @@
         ],
         "additionalProperties": false
       },
+      "CircuitGuardIntervention": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "description": "Time of the intervention.",
+            "type": "string"
+          },
+          "direction": {
+            "description": "Load the guard lowered: import, export or release.",
+            "type": "string"
+          },
+          "excess": {
+            "description": "Power over the limit in W.",
+            "type": "number"
+          },
+          "devices": {
+            "description": "Devices lowered and what they were set to.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "at",
+          "direction",
+          "excess",
+          "devices"
+        ]
+      },
+      "CircuitGuard": {
+        "type": "object",
+        "properties": {
+          "margin": {
+            "description": "Share above the limit before the guard acts, 0.1 = 10 %.",
+            "type": "number"
+          },
+          "blind": {
+            "description": "No measurement for longer than the guard timeout, the batteries are released to normal.",
+            "type": "boolean"
+          },
+          "lastIntervention": {
+            "$ref": "#/components/schemas/CircuitGuardIntervention",
+            "description": "Last intervention of the guard."
+          }
+        },
+        "required": [
+          "margin"
+        ]
+      },
       "Circuit": {
         "description": "A load management circuit limiting power and current of its assigned loadpoints.",
         "type": "object",
@@ -5541,6 +5591,10 @@
           "maxCurrent": {
             "description": "Maximum allowed current in A.",
             "type": "number"
+          },
+          "guard": {
+            "$ref": "#/components/schemas/CircuitGuard",
+            "description": "Fast guard of the circuit, missing when it is off."
           }
         },
         "required": [

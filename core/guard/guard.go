@@ -606,15 +606,21 @@ func (g *Guard) plan(c *circuitState, e excess, measured map[string]float64, nee
 			share = min(share, r)
 			remaining -= share
 
+			// the whole room lands exactly on its edge, a unit conversion must not leave a rest
+			delta := share * factor(s)
+			if share >= r {
+				delta = room(s, chargeOnly)
+			}
+
 			var target float64
 			switch {
 			case dir == Export:
-				target = max(0, s.measured-share*factor(s))
+				target = max(0, math.Floor(s.measured-delta))
 			case chargeOnly:
 				// unknown direction: less charging only, never discharging
-				target = min(0, s.measured+share*factor(s))
+				target = min(0, math.Ceil(s.measured+delta))
 			default:
-				target = s.measured + share*factor(s)
+				target = math.Ceil(s.measured + delta)
 				if s.discharge > 0 {
 					target = min(target, s.discharge)
 				}

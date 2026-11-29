@@ -51,8 +51,9 @@ func (site *Site) guardedBatteries(c api.Circuit) []guard.Battery {
 // controllable battery goes through its writer, the cycle's and the guard's.
 func (site *Site) configureGuards() {
 	var (
-		circuits  []guard.Circuit
-		batteries = make(map[string]guard.Battery)
+		circuits   []guard.Circuit
+		batteries  = make(map[string]guard.Battery)
+		loadpoints = make(map[int]bool)
 	)
 
 	for _, dev := range config.Circuits().Devices() {
@@ -76,6 +77,12 @@ func (site *Site) configureGuards() {
 			gc.Batteries = append(gc.Batteries, b.Name)
 			batteries[b.Name] = b
 		}
+		for i, lp := range site.loadpoints {
+			if circuitContains(c, lp.GetCircuit()) {
+				gc.Loadpoints = append(gc.Loadpoints, guardLoadpointName(i))
+				loadpoints[i] = true
+			}
+		}
 		circuits = append(circuits, gc)
 	}
 
@@ -94,7 +101,23 @@ func (site *Site) configureGuards() {
 		}
 	}
 
-	site.guard = guard.New(site.log, circuits, bb)
+	// every charger in a guarded circuit is written through its writer, the loadpoint's writes and the guard's
+	var lps []guard.Loadpoint
+	for i, lp := range site.loadpoints {
+		if !loadpoints[i] {
+			continue
+		}
+		w := guard.NewChargerWriter(lp.charger)
+		lp.charger, lp.guardWriter = w, w
+		lps = append(lps, guard.Loadpoint{Name: guardLoadpointName(i), Title: lp.GetTitle(), Writer: w})
+	}
+
+	site.guard = guard.New(site.log, circuits, bb, lps)
+}
+
+// guardLoadpointName names a loadpoint for the guard by its position, the order the guard switches off in
+func guardLoadpointName(i int) string {
+	return fmt.Sprintf("lp%d", i+1)
 }
 
 // guardOffWarning describes a circuit whose guard is off while evcc controls devices in it: their max power against

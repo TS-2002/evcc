@@ -39,7 +39,8 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		BatteryModes          []string       // optional, modes supported by batteryMode if it cannot report them itself
 		BatteryPower          *plugin.Config // optional, requires batteryMode to hand control back
 		BatteryPowerRefresh   time.Duration  // optional, rewrites the power setpoint this often while it holds
-		BatteryPowerTimeout   time.Duration  // optional, a setpoint not confirmed by the control cycle for this long hands control back (normal), default 2m
+		BatteryPowerFallback  time.Duration  // optional, the device ends a setpoint by itself after this long, declared by the template
+		BatteryPowerTimeout   time.Duration  // optional, a setpoint not confirmed by the control cycle for this long hands control back (normal), default 3 cycles, at most the fallback
 
 		// battery load management, read by the site
 		BatteryCircuit string `mapstructure:"circuit"` // optional, circuit the battery sits in
@@ -181,13 +182,18 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 			}
 
 			// the setpoint holds only while the control cycle confirms it, then normal hands control back
+			timeout, err := batteryPowerTimeout(cc.BatteryPowerTimeout, cc.BatteryPowerRefresh, cc.BatteryPowerFallback, getControlInterval())
+			if err != nil {
+				return nil, err
+			}
+
 			refresher = newBatteryPowerRefresher(ctx, powerS, func() error {
 				return setMode(api.BatteryNormal)
-			}, cc.BatteryPowerRefresh, cc.BatteryPowerTimeout)
+			}, cc.BatteryPowerRefresh, timeout)
 
 			implement.Has(m, implement.BatteryPowerController(refresher.SetBatteryPower))
-		} else if cc.BatteryPowerRefresh > 0 || cc.BatteryPowerTimeout > 0 {
-			return nil, errors.New("battery power refresh/timeout: requires batterypower")
+		} else if cc.BatteryPowerRefresh > 0 || cc.BatteryPowerTimeout > 0 || cc.BatteryPowerFallback > 0 {
+			return nil, errors.New("battery power refresh/timeout/fallback: requires batterypower")
 		}
 
 		return m, nil

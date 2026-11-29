@@ -92,10 +92,12 @@ type BatteryController interface {
 // BatteryPowerController optionally sets the home battery AC power in W.
 // The sign follows the battery meter: positive discharges, negative charges, 0 holds the battery idle.
 // The setpoint holds only while the control cycle confirms it: evcc sets it each cycle, the meter writes it on
-// change only. Not confirmed for batterypowertimeout (default 2m) it expires and the meter sets BatteryNormal, so a
-// hanging cycle never keeps the battery charging or discharging. A device that keeps a setpoint for a limited time
-// is rewritten by its meter (batterypowerrefresh) while it holds. Any battery mode ends the setpoint,
-// SetBatteryMode(BatteryNormal) hands control back to the device.
+// change only. Not confirmed for batterypowertimeout (default three control cycles) it expires: the meter sets
+// BatteryNormal at once, retried until it succeeds, and the next setpoint returns ErrBatteryPowerExpired once. A
+// hanging cycle never keeps the battery charging or discharging. The timeout never exceeds the device's own
+// fallback (batterypowerfallback), the time after which the device ends a setpoint by itself, which is only the net
+// below. Such a device is rewritten by its meter (batterypowerrefresh, shorter than the fallback) while the setpoint
+// holds. Any battery mode ends the setpoint, SetBatteryMode(BatteryNormal) hands control back to the device.
 type BatteryPowerController interface {
 	SetBatteryPower(power float64) error
 }

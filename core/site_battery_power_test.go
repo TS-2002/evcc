@@ -165,6 +165,47 @@ func TestBatteryGridChargePowerWrites(t *testing.T) {
 	ctrl.Finish()
 }
 
+// TestBatteryPowerExpiredReenters guards C1: a setpoint the meter handed back is entered anew, normal first and the
+// whole charge reserved, never confirmed as if it still held
+func TestBatteryPowerExpiredReenters(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	bat, batCon, batPow := powerBattery(ctrl)
+	c := powerCircuitFunc(ctrl, func() float64 { return 8000 })
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+		circuit:       c,
+		metersValid:   true,
+		siteState:     siteState{battery: types.BatteryState{Power: -3000}},
+	}
+
+	gomock.InOrder(
+		batCon.EXPECT().SetBatteryMode(api.BatteryNormal),
+		batPow.EXPECT().SetBatteryPower(-5000.0),
+		batPow.EXPECT().SetBatteryPower(-5000.0).Return(api.ErrBatteryPowerExpired),
+		batCon.EXPECT().SetBatteryMode(api.BatteryNormal),
+		batPow.EXPECT().SetBatteryPower(-5000.0),
+	)
+
+	site.updateBatteryMode(true, false, api.Rate{})
+
+	// expired: forgotten, the cycle goes on
+	site.updateBatteryMode(true, false, api.Rate{})
+	_, held := site.batteryPowerWritten["bat"]
+	assert.False(t, held)
+	assert.Equal(t, api.BatteryUnknown, site.batteryModeApplied["bat"])
+
+	// entered anew
+	site.updateBatteryMode(true, false, api.Rate{})
+	assert.Equal(t, -5000.0, site.batteryPowerWritten["bat"].power)
+	assert.Equal(t, api.BatteryCharge, site.batteryModeApplied["bat"])
+
+	ctrl.Finish()
+}
+
 // TestImportBudget guards the slot budget of evcc-io/evcc#35251: catch up below the limit, pay back above it
 func TestImportBudget(t *testing.T) {
 	for _, tc := range []struct {

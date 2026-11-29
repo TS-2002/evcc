@@ -37,6 +37,10 @@ var ErrNotAvailable = permanent("not available")
 // ErrUnsupportedPlatform indicates unsupported hardware platform
 var ErrUnsupportedPlatform = permanent("unsupported platform")
 
+// ErrBatteryPowerExpired indicates that a battery power setpoint expired without confirmation and control was
+// handed back to the device. The next setpoint enters power control anew.
+var ErrBatteryPowerExpired = errors.New("battery power setpoint expired")
+
 // ErrMustRetry indicates that a rate-limited operation should be retried
 var ErrMustRetry = errors.New("must retry")
 

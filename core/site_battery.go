@@ -555,7 +555,15 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 
 				written, err := site.writeBatteryPower(name, bpc, -share, time.Now())
 				if err != nil {
-					if !errors.Is(err, api.ErrNotAvailable) {
+					// the device's state is unknown: the next cycle enters power control anew, normal first,
+					// then the setpoint with its whole charge reserved
+					delete(site.batteryPowerWritten, name)
+					delete(site.batteryModeApplied, name)
+
+					switch {
+					case errors.Is(err, api.ErrBatteryPowerExpired):
+						site.log.WARN.Printf("battery %s: power setpoint expired, entering power control anew", deviceTitleOrName(dev))
+					case !errors.Is(err, api.ErrNotAvailable):
 						return err
 					}
 					continue

@@ -133,9 +133,20 @@ func TestBatteryPower(t *testing.T) {
 		require.ErrorContains(t, err, "requires batterypower")
 	})
 
+	t.Run("timeout above the device fallback", func(t *testing.T) {
+		cfg := base()
+		cfg["batterypower"] = js(`batteryPower`)
+		cfg["batterypowerrefresh"] = "30s"
+		cfg["batterypowerfallback"] = "1m"
+		cfg["batterypowertimeout"] = "2m"
+
+		_, err := NewConfigurableFromConfig(ctx, cfg)
+		require.ErrorContains(t, err, "must not exceed the device fallback")
+	})
+
 	t.Run("timeout requires batterypower", func(t *testing.T) {
 		cfg := base()
-		cfg["batterypowertimeout"] = "2m"
+		cfg["batterypowertimeout"] = "30s"
 
 		_, err := NewConfigurableFromConfig(ctx, cfg)
 		require.ErrorContains(t, err, "requires batterypower")
@@ -255,30 +266,78 @@ func newTestRefresher(t *testing.T, refresh, timeout time.Duration) (*batteryPow
 	return r, rec, clk, step
 }
 
-// TestBatteryPowerConfirm guards C1 (Timo 29.11.): the setpoint holds only while the control cycle confirms it
+// TestBatteryPowerTimeout guards the timeout: three control cycles by default, never longer than the device's own
+// fallback, never shorter than two cycles
+func TestBatteryPowerTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name                                  string
+		configured, refresh, fallback, period time.Duration
+		expect                                time.Duration
+		err                                   string
+	}{
+		{"three cycles", 0, 0, 0, 10 * time.Second, 30 * time.Second, ""},
+		{"cut to the device fallback", 0, 30 * time.Second, time.Minute, 30 * time.Second, time.Minute, ""},
+		{"configured", 45 * time.Second, 30 * time.Second, time.Minute, 10 * time.Second, 45 * time.Second, ""},
+		{"configured above the fallback", 2 * time.Minute, 30 * time.Second, time.Minute, 10 * time.Second, 0, "must not exceed the device fallback"},
+		{"refresh not inside the fallback", 0, time.Minute, time.Minute, 10 * time.Second, 0, "must be shorter than the device fallback"},
+		{"fallback below two cycles", 0, 30 * time.Second, time.Minute, time.Minute, 0, "at least two control cycles"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := batteryPowerTimeout(tc.configured, tc.refresh, tc.fallback, tc.period)
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expect, res)
+		})
+	}
+}
+
+// TestBatteryPowerConfirm guards C1 (Timo 29.11.): the setpoint holds only while the control cycle confirms it.
+// Timeout 30s (3 cycles of 10s), refresh 20s, checks every 7.5s.
 func TestBatteryPowerConfirm(t *testing.T) {
-	t.Run("confirmation in time holds and refreshes", func(t *testing.T) {
-		r, rec, _, step := newTestRefresher(t, time.Minute, 2*time.Minute)
+	const (
+		refresh = 20 * time.Second
+		timeout = 30 * time.Second
+	)
+
+	t.Run("restart: nothing written without a cycle", func(t *testing.T) {
+		r, rec, clk, _ := newTestRefresher(t, refresh, timeout)
+
+		clk.Add(10 * time.Minute)
+		time.Sleep(10 * time.Millisecond)
+
+		writes, normals := rec.counts()
+		require.Zero(t, writes)
+		require.Zero(t, normals)
+		require.Nil(t, r.cancel)
+	})
+
+	t.Run("confirmation in time: no hand back", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, refresh, timeout)
 
 		require.NoError(t, r.SetBatteryPower(-2000))
 
-		// a cycle every 30s confirms, the unchanged setpoint is rewritten every minute only
-		for range 10 {
+		// confirmed every 15s for a minute, rewritten every 15s (early rather than late)
+		for i := range 8 {
 			step()
-			require.NoError(t, r.SetBatteryPower(-2000))
+			if i%2 == 1 {
+				require.NoError(t, r.SetBatteryPower(-2000))
+			}
 		}
 
 		writes, normals := rec.counts()
-		require.Equal(t, 1+5, writes)
+		require.Equal(t, 1+4, writes)
 		require.Zero(t, normals)
 	})
 
-	t.Run("cycle hangs: refresh stops, normal hands back", func(t *testing.T) {
-		r, rec, _, step := newTestRefresher(t, time.Minute, 2*time.Minute)
+	t.Run("cycle hangs: normal after three cycles", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, refresh, timeout)
 
 		require.NoError(t, r.SetBatteryPower(-2000))
 
-		// 2 min without confirmation still hold, refreshed at 1 and 2 min
+		// up to 30s the setpoint holds, refreshed at 15 and 30s
 		for range 4 {
 			step()
 		}
@@ -286,7 +345,7 @@ func TestBatteryPowerConfirm(t *testing.T) {
 		require.Equal(t, 3, writes)
 		require.Zero(t, normals)
 
-		// after 2.5 min: expired, normal written, no refresh
+		// at 37.5s, one check after the timeout: normal written at once, no refresh
 		step()
 		writes, normals = rec.counts()
 		require.Equal(t, 3, writes)
@@ -298,53 +357,66 @@ func TestBatteryPowerConfirm(t *testing.T) {
 		require.False(t, r.active)
 		r.mu.Unlock()
 
-		// the cycle recovers: the same setpoint is written again
+		// the cycle recovers: told once, then the setpoint is written anew
+		require.ErrorIs(t, r.SetBatteryPower(-2000), api.ErrBatteryPowerExpired)
+		writes, _ = rec.counts()
+		require.Equal(t, 3, writes)
+
 		require.NoError(t, r.SetBatteryPower(-2000))
 		writes, _ = rec.counts()
 		require.Equal(t, 4, writes)
 	})
 
-	t.Run("without refresh the setpoint expires too", func(t *testing.T) {
-		r, rec, _, step := newTestRefresher(t, 0, 2*time.Minute)
-
-		require.NoError(t, r.SetBatteryPower(3000))
-		for range 4 {
-			step()
-		}
-		writes, normals := rec.counts()
-		require.Equal(t, 1, writes)
-		require.Zero(t, normals)
-
-		step()
-		_, normals = rec.counts()
-		require.Equal(t, 1, normals)
-	})
-
-	t.Run("normal is retried until it succeeds", func(t *testing.T) {
-		r, rec, _, step := newTestRefresher(t, time.Minute, 2*time.Minute)
+	t.Run("normal fails: retried next check", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, refresh, timeout)
 		rec.normErr = []error{errors.New("timeout"), errors.New("timeout")}
 
 		require.NoError(t, r.SetBatteryPower(-2000))
-		for range 7 {
+		for range 7 { // expires at 37.5s, fails twice, succeeds at 52.5s
 			step()
 		}
 		writes, normals := rec.counts()
 		require.Equal(t, 3, writes) // no refresh after expiry
 		require.Equal(t, 1, normals)
+
+		r.mu.Lock()
+		require.Nil(t, r.cancel)
+		r.mu.Unlock()
 	})
 
-	t.Run("failed write hands back", func(t *testing.T) {
-		r, rec, _, step := newTestRefresher(t, time.Minute, 2*time.Minute)
+	t.Run("failed refresh: no extension, normal at once", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, refresh, timeout)
+
+		require.NoError(t, r.SetBatteryPower(-2000))
+		rec.mu.Lock()
+		rec.setErr = errors.New("timeout")
+		rec.mu.Unlock()
+
+		// confirmed every check, the refresh at 15s fails
+		step()
+		require.NoError(t, r.SetBatteryPower(-2000))
+		step()
+
+		_, normals := rec.counts()
+		require.Equal(t, 1, normals)
+		require.ErrorIs(t, r.SetBatteryPower(-2000), api.ErrBatteryPowerExpired)
+	})
+
+	t.Run("failed setpoint write: normal next check", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, refresh, timeout)
 		rec.setErr = errors.New("timeout")
 
-		require.Error(t, r.SetBatteryPower(-2000))
+		err := r.SetBatteryPower(-2000)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, api.ErrBatteryPowerExpired)
+
 		step()
 		_, normals := rec.counts()
 		require.Equal(t, 1, normals)
 	})
 
 	t.Run("a new setpoint is written, a mode stops", func(t *testing.T) {
-		r, rec, clk, _ := newTestRefresher(t, time.Minute, 2*time.Minute)
+		r, rec, clk, _ := newTestRefresher(t, refresh, timeout)
 
 		require.NoError(t, r.SetBatteryPower(-2000))
 		require.NoError(t, r.SetBatteryPower(1000))

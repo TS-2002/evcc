@@ -15,6 +15,16 @@ params:
     help:
       de: Maximal erlaubte Gesamtleistung in diesem Stromkreis.
       en: Maximum total power allowed in this circuit.
+  - name: maxexportpower
+    type: int
+    unit: W
+    advanced: true
+    description:
+      de: Maximale Einspeiseleistung
+      en: Maximum export power
+    help:
+      de: Maximal erlaubte Einspeisung in diesem Stromkreis, z. B. durch Entladen einer Batterie. Nur mit Zähler. 0 = keine Grenze.
+      en: Maximum export allowed in this circuit, e.g. from discharging a battery. Requires a meter. 0 = no limit.
   - name: meter
   - name: parent
     description:
@@ -24,5 +34,6 @@ render: |
   type: custom
   maxcurrent: {{ .maxcurrent }}
   maxpower: {{ .maxpower }}
+  maxexportpower: {{ .maxexportpower }}
   meter: {{ .meter }}
   parent: {{ .parent }}

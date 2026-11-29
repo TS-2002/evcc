@@ -7,6 +7,7 @@ import (
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/util"
+	"github.com/evcc-io/evcc/util/grid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -261,4 +262,152 @@ func TestCircuitReservationParent(t *testing.T) {
 	// a sibling sees the parent's reservation
 	assert.Equal(t, 4000.0, other.ValidatePower(0, 11000))
 	assert.Equal(t, 12.0, other.ValidateCurrent(0, 16))
+}
+
+// TestCircuitValidateSignedPower guards the signed validation of a battery against import and export headroom
+// (spec S3.4, acceptance criteria of step 3)
+func TestCircuitValidateSignedPower(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		meterless bool
+		maxExport float64
+		power     float64 // measured circuit power, negative exports
+		old, new  float64 // participant power, negative feeds
+		expect    float64
+	}{
+		{"grid charging, headroom 3 kW, request 5 kW", false, 0, 7000, 0, 5000, 3000},
+		{"overloaded circuit asks for discharging", false, 0, 12000, 0, 0, -2000},
+		{"export limit 2 kW, measured 1 kW export, 5 kW discharge request adds at most 1 kW", false, 2000, -1000, 0, -5000, -1000},
+		{"export overhang reduces discharging", false, 2000, -3000, -4000, -4000, -3000},
+		{"no export limit allows full discharging", false, 0, -1000, 0, -5000, -5000},
+		{"meterless circuit never asks for discharging", true, 0, 12000, 0, 0, 0},
+		{"meterless circuit does not cap discharging", true, 2000, 0, 0, -5000, -5000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+
+			var meter api.Meter
+			var lp []api.CircuitLoad
+			if !tc.meterless {
+				m := api.NewMockMeter(ctrl)
+				m.EXPECT().CurrentPower().Return(tc.power, nil)
+				meter = m
+			}
+
+			c, err := New(util.NewLogger("foo"), "foo", 0, 10000, meter, 0)
+			require.NoError(t, err)
+			c.SetMaxExportPower(tc.maxExport)
+
+			if tc.meterless {
+				lp = []api.CircuitLoad{fakeLoad{c, tc.power}}
+			}
+
+			require.NoError(t, c.Update(lp))
+			assert.Equal(t, tc.expect, c.ValidateSignedPower(tc.old, tc.new))
+		})
+	}
+}
+
+// TestCircuitValidateSignedPowerParent guards that the smaller headroom of circuit and parents wins
+func TestCircuitValidateSignedPowerParent(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	pm := api.NewMockMeter(ctrl)
+	parent, err := New(util.NewLogger("foo"), "parent", 0, 6000, pm, 0)
+	require.NoError(t, err)
+
+	cm := api.NewMockMeter(ctrl)
+	child, err := New(util.NewLogger("foo"), "child", 0, 10000, cm, 0)
+	require.NoError(t, err)
+	require.NoError(t, child.setParent(parent))
+
+	pm.EXPECT().CurrentPower().Return(2000.0, nil)
+	cm.EXPECT().CurrentPower().Return(1000.0, nil)
+	require.NoError(t, parent.Update(nil))
+
+	// child allows 9 kW, parent 4 kW
+	assert.Equal(t, 4000.0, child.ValidateSignedPower(0, 5000))
+}
+
+// TestCircuitBlind guards that a circuit whose meter timed out reports blind and allows no increase
+func TestCircuitBlind(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	m := api.NewMockMeter(ctrl)
+	c, err := New(util.NewLogger("foo"), "foo", 0, 10000, m, time.Nanosecond)
+	require.NoError(t, err)
+
+	m.EXPECT().CurrentPower().Return(0.0, errors.New("timeout")).AnyTimes()
+	time.Sleep(time.Millisecond)
+	assert.Error(t, c.Update(nil))
+
+	assert.True(t, c.Blind())
+	assert.Equal(t, 1000.0, c.ValidateSignedPower(1000, 5000))
+	assert.Equal(t, -2000.0, c.ValidateSignedPower(1000, -2000))
+}
+
+// fakeLoad is a loadpoint drawing a fixed power on a circuit
+type fakeLoad struct {
+	circuit api.Circuit
+	power   float64
+}
+
+func (l fakeLoad) GetCircuit() api.Circuit     { return l.circuit }
+func (l fakeLoad) GetChargePower() float64     { return l.power }
+func (l fakeLoad) GetMaxPhaseCurrent() float64 { return 0 }
+
+// TestCircuitValidateSignedCurrentExport guards that a fuse is protected in both directions: 16 A fuse, PV feeds
+// 8 kW (about 11.6 A per phase), a battery discharge request of 5 kW is capped to the remaining 4.4 A per phase
+func TestCircuitValidateSignedCurrentExport(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	type combined struct {
+		*api.MockMeter
+		*api.MockPhaseCurrents
+		fixedPowers
+	}
+	m := combined{api.NewMockMeter(ctrl), api.NewMockPhaseCurrents(ctrl), fixedPowers{-8000.0 / 3}}
+
+	c, err := New(util.NewLogger("foo"), "foo", 16, 0, m, 0)
+	require.NoError(t, err)
+
+	i := grid.PowerToCurrent(8000, 3)
+	m.MockMeter.EXPECT().CurrentPower().Return(-8000.0, nil)
+	m.MockPhaseCurrents.EXPECT().Currents().Return(i, i, i, nil)
+	require.NoError(t, c.Update(nil))
+
+	// discharging 5 kW would feed about 7.2 A more on each phase
+	assert.InDelta(t, -(16 - i), c.ValidateSignedCurrent(0, -grid.PowerToCurrent(5000, 3)), 1e-9)
+
+	// charging is not limited by the export side
+	assert.Equal(t, 10.0, c.ValidateSignedCurrent(0, 10))
+}
+
+// fixedPowers reports the same power on each phase
+type fixedPowers struct{ p float64 }
+
+func (f fixedPowers) Powers() (float64, float64, float64, error) { return f.p, f.p, f.p, nil }
+
+// TestCircuitValidateSignedCurrentUnsigned guards that unsigned phase currents never ask for discharging: an export
+// read as consumption must not be amplified by the battery
+func TestCircuitValidateSignedCurrentUnsigned(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	type combined struct {
+		*api.MockMeter
+		*api.MockPhaseCurrents
+	}
+	m := combined{api.NewMockMeter(ctrl), api.NewMockPhaseCurrents(ctrl)}
+
+	c, err := New(util.NewLogger("foo"), "foo", 16, 0, m, 0)
+	require.NoError(t, err)
+
+	// 12 kW export with 18 A per phase, currents without sign
+	m.MockMeter.EXPECT().CurrentPower().Return(-12000.0, nil)
+	m.MockPhaseCurrents.EXPECT().Currents().Return(18.0, 18.0, 18.0, nil)
+	require.NoError(t, c.Update(nil))
+
+	// idle battery: neither asked to discharge nor capped while discharging
+	assert.Equal(t, 0.0, c.ValidateSignedCurrent(0, 5))
+	assert.Equal(t, -7.0, c.ValidateSignedCurrent(0, -7))
 }

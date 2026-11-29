@@ -74,53 +74,63 @@ func (site *Site) gridImportBudget() (float64, bool) {
 	return limit, true
 }
 
-// blindValue reports a circuit measurement the circuit has given up on (meter timeout)
-func blindValue(v float64) bool {
-	return v >= math.MaxFloat64/2
-}
-
-// batteryChargeTarget returns the signed grid charge power of the power controlled batteries (positive charges):
-// the charge limit, reduced to the headroom of the root circuit and the slot's import budget, down to discharging
-// as far as an overloaded circuit or an exceeded budget needs. False when a limit cannot be measured.
-func (site *Site) batteryChargeTarget(chargeLimit, dischargeLimit float64) (float64, bool) {
-	res := chargeLimit
+// batteryChargeBounds returns the signed grid charge power range (positive charges) of the power controlled
+// batteries. The upper bound is the charge limit, lowered to the import headroom of the circuit and its parents and
+// to the slot's import budget, down to discharging as far as they are exceeded. The lower bound is the discharge
+// limit, raised to the export headroom of the circuit and its parents. False when a limit cannot be measured.
+func (site *Site) batteryChargeBounds(chargeLimit, dischargeLimit float64) (lo, hi float64, ok bool) {
 	state := site.state()
 
 	// a failed battery power read reports 0 W, which would count as headroom
 	if state.batteryFailed {
-		return 0, false
+		return 0, 0, false
 	}
 
-	// the battery's own draw is part of the measured grid and circuit power
-	charging := -state.battery.Power
+	lo, hi = -dischargeLimit, chargeLimit
 
 	if c := site.circuit; c != nil {
-		power, current := c.GetChargePower(), c.GetMaxPhaseCurrent()
-		if blindValue(power) || blindValue(current) {
-			return 0, false
+		if c.Blind() {
+			return 0, 0, false
 		}
 
-		// a meterless circuit sums loadpoints only, the battery draw is not part of it
-		own := charging
+		// the battery's present power as the circuit measures it, positive charges
+		old := -state.battery.Power
 		if !c.HasMeter() {
-			own = 0
+			old = 0
 		}
 
-		if maxPower := c.EffectiveMaxPower(); maxPower > 0 {
-			res = min(res, maxPower-power+own)
-		}
+		hi = c.ValidateSignedPower(old, hi)
+		lo = c.ValidateSignedPower(old, lo)
 
-		// shortcut: three-phase battery, as in the start gate of #34401
-		if maxCurrent := c.GetMaxCurrent(); maxCurrent > 0 {
-			res = min(res, grid.CurrentToPower(maxCurrent-current, 3)+own)
+		// shortcut: three-phase battery, as in the start gate of #34401. A fuse knows no direction, the discharge
+		// bound is checked against the phase current as well.
+		oldCurrent := grid.PowerToCurrent(old, 3)
+		if current := c.ValidateSignedCurrent(oldCurrent, grid.PowerToCurrent(hi, 3)); current < grid.PowerToCurrent(hi, 3) {
+			hi = grid.CurrentToPower(current, 3)
+		}
+		if current := c.ValidateSignedCurrent(oldCurrent, grid.PowerToCurrent(lo, 3)); current > grid.PowerToCurrent(lo, 3) {
+			lo = grid.CurrentToPower(current, 3)
 		}
 	}
 
 	if budget, ok := site.gridImportBudget(); ok {
-		res = min(res, budget-state.gridPower+charging)
+		// the battery's own draw is part of the measured grid power
+		hi = min(hi, budget-state.gridPower-state.battery.Power)
 	}
 
-	return max(res, -dischargeLimit), true
+	hi = max(hi, -dischargeLimit)
+	lo = min(max(lo, -dischargeLimit), hi)
+
+	return lo, hi, true
+}
+
+// externalChargeTarget returns the signed charge power (positive charges) for an external setpoint (positive
+// discharges): the setpoint within the battery's power limits and within the load managed bounds, so it never
+// charges more than the import side allows, discharges further when that is exceeded and never discharges more
+// than the export side allows
+func externalChargeTarget(setpoint, lo, hi, chargeLimit, dischargeLimit float64) float64 {
+	requested := min(max(-setpoint, -dischargeLimit), chargeLimit)
+	return min(max(requested, lo), hi)
 }
 
 // batteryPowerShares splits the signed setpoint (positive charges) evenly over the power controlled batteries
@@ -148,12 +158,4 @@ func (site *Site) writeBatteryPower(name string, bpc api.BatteryPowerController,
 
 	site.batteryPowerWritten[name] = batteryPowerSetpoint{power: power, at: now}
 	return true, nil
-}
-
-// externalChargeTarget returns the signed charge power (positive charges) for an external setpoint (positive
-// discharges): the setpoint within the battery's power limits, never charging more than the load managed limit
-// allows and discharging further when the limit requires it
-func externalChargeTarget(setpoint, limit, chargeLimit, dischargeLimit float64) float64 {
-	requested := min(max(-setpoint, -dischargeLimit), chargeLimit)
-	return min(requested, limit)
 }

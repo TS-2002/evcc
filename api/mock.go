@@ -988,6 +988,20 @@ func (m *MockCircuit) EXPECT() *MockCircuitMockRecorder {
 	return m.recorder
 }
 
+// Blind mocks base method.
+func (m *MockCircuit) Blind() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Blind")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// Blind indicates an expected call of Blind.
+func (mr *MockCircuitMockRecorder) Blind() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Blind", reflect.TypeOf((*MockCircuit)(nil).Blind))
+}
+
 // EffectiveMaxPower mocks base method.
 func (m *MockCircuit) EffectiveMaxPower() float64 {
 	m.ctrl.T.Helper()
@@ -1212,6 +1226,34 @@ func (m *MockCircuit) ValidatePower(old, new float64) float64 {
 func (mr *MockCircuitMockRecorder) ValidatePower(old, new any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ValidatePower", reflect.TypeOf((*MockCircuit)(nil).ValidatePower), old, new)
+}
+
+// ValidateSignedCurrent mocks base method.
+func (m *MockCircuit) ValidateSignedCurrent(old, new float64) float64 {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ValidateSignedCurrent", old, new)
+	ret0, _ := ret[0].(float64)
+	return ret0
+}
+
+// ValidateSignedCurrent indicates an expected call of ValidateSignedCurrent.
+func (mr *MockCircuitMockRecorder) ValidateSignedCurrent(old, new any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ValidateSignedCurrent", reflect.TypeOf((*MockCircuit)(nil).ValidateSignedCurrent), old, new)
+}
+
+// ValidateSignedPower mocks base method.
+func (m *MockCircuit) ValidateSignedPower(old, new float64) float64 {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ValidateSignedPower", old, new)
+	ret0, _ := ret[0].(float64)
+	return ret0
+}
+
+// ValidateSignedPower indicates an expected call of ValidateSignedPower.
+func (mr *MockCircuitMockRecorder) ValidateSignedPower(old, new any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ValidateSignedPower", reflect.TypeOf((*MockCircuit)(nil).ValidateSignedPower), old, new)
 }
 
 // MockDimmer is a mock of Dimmer interface.

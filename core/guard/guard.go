@@ -40,6 +40,7 @@ type Circuit struct {
 	Meter       api.Meter
 	Limits      Limits
 	Batteries   []string // names of the controllable batteries inside the circuit, at any depth
+	Loadpoints  []string // names of the loadpoints inside the circuit, at any depth, in config order
 }
 
 // Battery is a controllable battery inside a guarded circuit
@@ -84,6 +85,8 @@ type Guard struct {
 	deviceTimeout time.Duration
 	circuits      []*circuitState
 	batteries     map[string]*Battery
+	loadpoints    map[string]*Loadpoint
+	lpStates      map[string]*lpState
 
 	busy sync.Map // device key → *atomic.Bool, a hanging call blocks only its own device
 
@@ -93,11 +96,17 @@ type Guard struct {
 }
 
 // New creates the guard of the circuits. The loop runs at the shortest interval and device timeout among them.
-func New(log *util.Logger, circuits []Circuit, batteries []Battery) *Guard {
+func New(log *util.Logger, circuits []Circuit, batteries []Battery, loadpoints []Loadpoint) *Guard {
 	g := &Guard{
-		log:       log,
-		clock:     clock.New(),
-		batteries: make(map[string]*Battery, len(batteries)),
+		log:        log,
+		clock:      clock.New(),
+		batteries:  make(map[string]*Battery, len(batteries)),
+		loadpoints: make(map[string]*Loadpoint, len(loadpoints)),
+		lpStates:   make(map[string]*lpState),
+	}
+
+	for _, lp := range loadpoints {
+		g.loadpoints[lp.Name] = &lp
 	}
 
 	for _, c := range circuits {
@@ -437,6 +446,16 @@ func (g *Guard) tick() {
 		return d
 	}
 
+	lpDemands := make(map[string]*lpDemand)
+	needLP := func(name string) *lpDemand {
+		d, ok := lpDemands[name]
+		if !ok {
+			d = new(lpDemand)
+			lpDemands[name] = d
+		}
+		return d
+	}
+
 	excesses := make(map[*circuitState]excess)
 
 	for _, c := range g.circuits {
@@ -467,20 +486,24 @@ func (g *Guard) tick() {
 		}
 
 		excesses[c] = e
-		g.plan(c, e, batteries, need)
+
+		// the loadpoints take what the batteries do not cover of an import, lowering them never helps an export
+		if uncoveredW, uncoveredA := g.plan(c, e, batteries, need); e.direction() == Import {
+			g.planLoadpoints(now, c, uncoveredW, uncoveredA, needLP)
+		}
 	}
 
-	if len(demands) == 0 && len(excesses) == 0 {
+	if len(demands) == 0 && len(lpDemands) == 0 && len(excesses) == 0 {
 		return
 	}
 
-	g.apply(now, demands, excesses, circuits)
+	g.apply(now, demands, lpDemands, excesses, circuits)
 }
 
 // plan distributes a circuit's excess over its batteries: setpoints first, shared by what each can still give, then
 // modes against the direction to normal for what the setpoints do not cover. A setpoint battery that could not be
 // read is released, it is never moved blind.
-func (g *Guard) plan(c *circuitState, e excess, measured map[string]float64, need func(string) *demand) {
+func (g *Guard) plan(c *circuitState, e excess, measured map[string]float64, need func(string) *demand) (uncoveredW, uncoveredA float64) {
 	dir := e.direction()
 	hold := c.Config.Hold
 
@@ -595,27 +618,29 @@ func (g *Guard) plan(c *circuitState, e excess, measured map[string]float64, nee
 	watts := func(candidate) float64 { return 1 }
 	amps := func(s candidate) float64 { return grid.Voltage * s.phases }
 
-	var uncovered float64
 	chargeOnly := false
 	if dir == Import {
-		uncovered = distribute(e.impPower, watts, false)
+		uncoveredW = distribute(e.impPower, watts, false)
 		// a current overload of unknown direction only lowers charging. It marks the battery's whole demand, also a
 		// power excess in the same tick loses its discharge relief: the safe side.
 		chargeOnly = e.impCurrent > 0 && !e.signed
-		uncovered += distribute(e.impCurrent, amps, chargeOnly) * grid.Voltage
+		uncoveredA = distribute(e.impCurrent, amps, chargeOnly)
 	} else {
-		uncovered = distribute(e.expPower, watts, false)
-		uncovered += distribute(e.expCurrent, amps, false) * grid.Voltage
+		uncoveredW = distribute(e.expPower, watts, false)
+		uncoveredA = distribute(e.expCurrent, amps, false)
 	}
 
-	if uncovered <= deadband {
-		return
+	if uncoveredW+uncoveredA*grid.Voltage <= deadband {
+		return 0, 0
 	}
 
-	// what the setpoints do not cover: the modes of the batteries without setpoint, decided at write time
+	// what the setpoints do not cover: the modes of the batteries without setpoint, decided at write time. Whether a
+	// released mode covers is only seen in the next tick, the loadpoints count with the setpoints alone.
 	for _, name := range c.Batteries {
 		need(name).merge(c, dir, chargeOnly, nil, true, hold)
 	}
+
+	return uncoveredW, uncoveredA
 }
 
 // write is the result of one battery's write
@@ -626,10 +651,17 @@ type write struct {
 }
 
 // apply writes the demands in parallel, once per battery, and logs each circuit's intervention
-func (g *Guard) apply(now time.Time, demands map[string]*demand, excesses map[*circuitState]excess, circuits map[string]measurement) {
+func (g *Guard) apply(now time.Time, demands map[string]*demand, lpDemands map[string]*lpDemand, excesses map[*circuitState]excess, circuits map[string]measurement) {
 	var mu sync.Mutex
 	results := make(map[string]write, len(demands))
-	calls := make(map[string]<-chan struct{}, len(demands))
+	lpResults := make(map[string]lpWrite, len(lpDemands))
+	calls := make(map[string]<-chan struct{}, len(demands)+len(lpDemands))
+
+	g.startLoadpoints(now, lpDemands, calls, func(name string, res lpWrite) {
+		mu.Lock()
+		defer mu.Unlock()
+		lpResults[name] = res
+	})
 
 	for name, d := range demands {
 		b := g.batteries[name]
@@ -689,6 +721,8 @@ func (g *Guard) apply(now time.Time, demands map[string]*demand, excesses map[*c
 			lowered[c] = append(lowered[c], text)
 		}
 	}
+
+	g.finishLoadpoints(now, lpDemands, done, lpResults, lowered)
 
 	for c, e := range excesses {
 		devices := lowered[c]

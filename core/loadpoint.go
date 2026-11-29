@@ -15,6 +15,7 @@ import (
 	"github.com/cenkalti/backoff/v4"
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/coordinator"
+	"github.com/evcc-io/evcc/core/guard"
 	"github.com/evcc-io/evcc/core/keys"
 	"github.com/evcc-io/evcc/core/loadpoint"
 	"github.com/evcc-io/evcc/core/metrics"
@@ -148,6 +149,7 @@ type Loadpoint struct {
 	vehicleIdentifier   string
 
 	charger          api.Charger
+	guardWriter      *guard.ChargerWriter // the charger's write path shared with the fast guard, nil without guard
 	chargeTimer      api.ChargeTimer
 	chargeRater      api.ChargeRater
 	chargedAtStartup float64 // session energy at startup
@@ -898,7 +900,7 @@ func (lp *Loadpoint) Prepare(site site.API, uiChan chan<- util.Param, pushChan c
 	}
 
 	// allow charger to access loadpoint
-	if ctrl, ok := lp.charger.(loadpoint.Controller); ok {
+	if ctrl, ok := api.Cap[loadpoint.Controller](lp.charger); ok {
 		ctrl.LoadpointControl(lp)
 	}
 }
@@ -913,6 +915,9 @@ func (lp *Loadpoint) setAndPublishEnabled(enabled bool) {
 
 // syncCharger updates charger status and synchronizes it with expectations
 func (lp *Loadpoint) syncCharger() error {
+	// what the guard switched counts as expected, not as out of sync
+	lp.syncGuard()
+
 	enabled, err := lp.charger.Enabled()
 	if err != nil {
 		return fmt.Errorf("charger enabled: %w", err)
@@ -1044,6 +1049,8 @@ func (lp *Loadpoint) actualMaxChargeCurrent() float64 {
 
 // setLimit applies charger current limits and enables/disables accordingly
 func (lp *Loadpoint) setLimit(current float64) error {
+	lp.syncGuard()
+
 	current = lp.roundedCurrent(current)
 
 	// apply circuit limits
@@ -1075,6 +1082,13 @@ func (lp *Loadpoint) setLimit(current float64) error {
 		current = limited
 	}
 
+	// the guard's ceiling for its hold: never more than it allowed, off when it switched off. The writer bounds the
+	// write itself again, an intervention may land in between.
+	if lp.guardWriter != nil {
+		lp.guardWriter.SetLimits(lp.effectiveMinCurrent(), lp.ActivePhases())
+		current = lp.guardWriter.Bound(current)
+	}
+
 	// https://github.com/evcc-io/evcc/issues/16309
 	effMinCurrent := lp.effectiveMinCurrent()
 	if effMaxCurrent := lp.effectiveMaxCurrent(); effMinCurrent > effMaxCurrent {
@@ -1088,6 +1102,11 @@ func (lp *Loadpoint) setLimit(current float64) error {
 			err = charger.MaxCurrentMillis(current)
 		} else {
 			err = lp.charger.MaxCurrent(int64(current))
+		}
+
+		if errors.Is(err, guard.ErrHeld) {
+			lp.log.DEBUG.Printf("set charge current limit %.3gA: %v", current, err)
+			return nil
 		}
 
 		if err != nil {
@@ -1111,7 +1130,10 @@ func (lp *Loadpoint) setLimit(current float64) error {
 
 	// set enabled/disabled
 	if enabled := current >= effMinCurrent; enabled != lp.enabled {
-		if err := lp.charger.Enable(enabled); err != nil {
+		if err := lp.charger.Enable(enabled); errors.Is(err, guard.ErrHeld) {
+			lp.log.DEBUG.Printf("charger %s: %v", status[enabled], err)
+			return nil
+		} else if err != nil {
 			v := lp.GetVehicle()
 			if vv, ok := api.Cap[api.Resurrector](v); enabled && ok && errors.Is(err, api.ErrAsleep) && !hasFeature(v, api.WakeUpDisabled) {
 				// https://github.com/evcc-io/evcc/issues/8254
@@ -1513,8 +1535,11 @@ func (lp *Loadpoint) scalePhases(phases int) error {
 			}
 		}
 
-		// switch phases
-		if err := cp.Phases1p3p(phases); err != nil {
+		// switch phases, more phases wait for the guard's hold
+		if err := cp.Phases1p3p(phases); errors.Is(err, guard.ErrHeld) {
+			lp.log.DEBUG.Printf("switch phases %dp: %v", phases, err)
+			return nil
+		} else if err != nil {
 			return fmt.Errorf("switch phases: %w", err)
 		}
 
@@ -2807,4 +2832,25 @@ NO_DIM:
 	if err != nil {
 		lp.log.ERROR.Println(err)
 	}
+}
+
+// syncGuard takes over what the guard wrote to the charger: the offered current and a switch-off. The fake charge
+// meter follows, a guard reduction does not pass through setLimit.
+func (lp *Loadpoint) syncGuard() {
+	if lp.guardWriter == nil {
+		return
+	}
+
+	current, enabled, fresh := lp.guardWriter.Take()
+	if !fresh {
+		return
+	}
+
+	lp.offeredCurrent = current
+	if !enabled && lp.enabled {
+		lp.setAndPublishEnabled(false)
+		lp.offeredCurrent = 0
+	}
+
+	lp.bus.Publish(evChargeCurrent, current)
 }

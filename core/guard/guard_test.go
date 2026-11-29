@@ -162,15 +162,22 @@ type testGuard struct {
 func testLimits() (float64, float64, float64) { return 10000, 16, 6000 }
 
 type testCircuit struct {
-	name      string
-	meter     api.Meter
-	limits    Limits
-	batteries []string
-	cfg       *circuit.GuardConfig
+	name       string
+	meter      api.Meter
+	limits     Limits
+	batteries  []string
+	loadpoints []string
+	cfg        *circuit.GuardConfig
 }
 
 // newTestGuard guards the circuits on a fake clock, the batteries' writers on the same clock
 func newTestGuard(t *testing.T, cc []testCircuit, bb ...Battery) *testGuard {
+	t.Helper()
+	return newTestGuardLP(t, cc, nil, bb...)
+}
+
+// newTestGuardLP guards the circuits with loadpoints too
+func newTestGuardLP(t *testing.T, cc []testCircuit, lps []Loadpoint, bb ...Battery) *testGuard {
 	t.Helper()
 
 	clk := clock.NewMock()
@@ -184,14 +191,17 @@ func newTestGuard(t *testing.T, cc []testCircuit, bb ...Battery) *testGuard {
 		if c.limits == nil {
 			c.limits = testLimits
 		}
-		circuits = append(circuits, Circuit{Name: c.name, Title: c.name, Config: cfg, Meter: c.meter, Limits: c.limits, Batteries: c.batteries})
+		circuits = append(circuits, Circuit{Name: c.name, Title: c.name, Config: cfg, Meter: c.meter, Limits: c.limits, Batteries: c.batteries, Loadpoints: c.loadpoints})
 	}
 
 	for i := range bb {
 		bb[i].Writer.clock = clk
 	}
+	for i := range lps {
+		lps[i].Writer.clock = clk
+	}
 
-	g := New(util.NewLogger("guard"), circuits, bb)
+	g := New(util.NewLogger("guard"), circuits, bb, lps)
 	g.clock = clk
 	g.start()
 

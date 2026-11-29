@@ -87,3 +87,22 @@ func planGoalSetter[T any](set func(time.Time, T) error) func(string) error {
 		return set(plan.Time, plan.Value)
 	}
 }
+
+// gridImportLimitSetter sets the grid import limit from {"power": W, "validUntil": "<RFC 3339>"}, empty or 0 clears it
+func gridImportLimitSetter(set func(float64, time.Time) error) func(string) error {
+	return func(payload string) error {
+		if payload == "" || isEmpty(payload) || payload == "0" {
+			return set(0, time.Time{})
+		}
+
+		var res struct {
+			Power      float64   `json:"power"`
+			ValidUntil time.Time `json:"validUntil"`
+		}
+		if err := json.Unmarshal([]byte(payload), &res); err != nil {
+			return err
+		}
+
+		return set(res.Power, res.ValidUntil)
+	}
+}

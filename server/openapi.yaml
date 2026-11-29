@@ -860,18 +860,37 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/NumberResult"
+  /gridimportlimit:
+    delete:
+      operationId: disableGridImportLimit
+      summary: Disable grid import limit
+      description: "Clears the grid import limit, load management falls back to the circuit's max power and HEMS."
+      tags:
+        - general
+      responses:
+        "200":
+          $ref: "#/components/responses/GridImportLimitResult"
   /gridimportlimit/{power}:
     post:
       operationId: setGridImportLimit
       summary: Set grid import limit
-      description: "Set the grid import limit as 15-min average in W for battery grid charging. The battery charges with the power the load management circuit and the running slot's import budget allow. 0 disables the limit."
+      description: "Set the grid import limit as 15-min average in W until the given end. It lowers the root circuit's limit for all loadpoints and batteries in every mode; within the running slot load management follows the import budget that keeps the slot average at the limit. Discharging batteries relieve the limit, never the circuit's max power. Requires a root circuit metered by the grid meter. Not persisted, ends at until and on restart. 0 clears the limit."
       tags:
         - general
       parameters:
         - $ref: "#/components/parameters/power"
+        - name: until
+          in: query
+          required: true
+          description: "End of the limit as RFC 3339 time, in the future and at most 24 h ahead, otherwise rejected."
+          schema:
+            type: string
+            format: date-time
       responses:
         "200":
-          $ref: "#/components/responses/NumberResult"
+          $ref: "#/components/responses/GridImportLimitResult"
+        "400":
+          description: "Invalid limit or end, or no root circuit metered by the grid meter."
   /solaradjusted/{enable}:
     post:
       operationId: setSolarAdjusted
@@ -2483,6 +2502,20 @@ components:
         application/json:
           schema:
             type: number
+    GridImportLimitResult:
+      description: Success - grid import limit and its end
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              power:
+                type: number
+                description: Grid import limit in W, 0 without one
+              validUntil:
+                type: string
+                format: date-time
+                description: End of the limit, omitted without one
     IntegerResult:
       description: Success - Integer result
       content:

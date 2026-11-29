@@ -95,8 +95,9 @@ type Site struct {
 	batteryGridDischarge      bool     // allow battery discharge to grid (experimental)
 
 	// grid settings
-	gridExportLimit float64 // static grid export power limit in W, 0 = disabled
-	gridImportLimit float64 // grid import limit as 15-min average for battery grid charging in W, 0 = disabled
+	gridExportLimit    float64         // static grid export power limit in W, 0 = disabled
+	gridImportLimit    gridImportLimit // grid import limit as 15-min average with its end, not persisted
+	circuitOnGridMeter bool            // the root circuit is metered by the grid meter, required for the grid import limit
 
 	// forecast settings
 	solarAdjusted bool // adjust solar forecast to real production data
@@ -297,6 +298,9 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 			site.collectors[site.Meters.GridMeterRef] = me
 		}
 	}
+
+	// the grid import limit acts on the root circuit, its budget comes from the grid meter
+	site.configureGridImportLimit()
 
 	// multiple pv
 	for _, ref := range site.Meters.PVMetersRef {
@@ -518,11 +522,6 @@ func (site *Site) restoreSettings() error {
 	}
 	if v, err := settings.Float(keys.GridExportLimit); err == nil {
 		if err := site.SetGridExportLimit(v); err != nil {
-			return err
-		}
-	}
-	if v, err := settings.Float(keys.GridImportLimit); err == nil {
-		if err := site.SetGridImportLimit(v); err != nil {
 			return err
 		}
 	}
@@ -1399,6 +1398,7 @@ func (site *Site) update(lp updater) {
 
 	site.updateCircuits()
 	site.applyHemsLimits()
+	site.publishGridImportLimit()
 
 	state, err := site.updateMeters()
 	site.metersValid = err == nil
@@ -1539,7 +1539,7 @@ func (site *Site) prepare() {
 	site.publish(keys.SolarAdjusted, site.solarAdjusted)
 	site.publish(keys.ResidualPower, site.GetResidualPower())
 	site.publish(keys.GridExportLimit, site.GetGridExportLimit())
-	site.publish(keys.GridImportLimit, site.GetGridImportLimit())
+	site.publishGridImportLimit()
 	site.publish(keys.ProfilePercentile, site.GetProfilePercentile())
 	site.publish(keys.OptimizerRiskProfile, site.GetOptimizerRiskProfile())
 	site.publish(keys.SmartCostAvailable, site.isDynamicTariff(api.TariffUsagePlanner))

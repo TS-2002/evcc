@@ -6,18 +6,12 @@ import (
 	"time"
 
 	"github.com/evcc-io/evcc/api"
-	"github.com/evcc-io/evcc/tariff"
 	"github.com/evcc-io/evcc/util/grid"
 )
 
-const (
-	// shortcut: fixed time the battery needs to follow the slot budget, as for the grid peak in evcc-io/evcc#35251
-	gridImportLag = time.Minute
-
-	// a setpoint is written again when it changes by this much. Refreshing it before the device falls back is
-	// the meter's job, its template declares how often (batteryPowerRefresh).
-	batteryPowerDeadband = 50.0 // W
-)
+// a setpoint is written again when it changes by this much. Refreshing it before the device falls back is
+// the meter's job, its template declares how often (batteryPowerRefresh).
+const batteryPowerDeadband = 50.0 // W
 
 // batteryPowerSetpoint is the last setpoint written to a battery
 type batteryPowerSetpoint struct {
@@ -88,39 +82,12 @@ func (site *Site) batteriesPower(bb []batteryLimits) float64 {
 	return res
 }
 
-// importBudget returns the grid import power allowed for the rest of the slot so that the slot average
-// stays at the limit, never above the limit and never below zero (evcc-io/evcc#35251). Energy is the slot's
-// import in kWh. The slot energy counts import only, an exhausted slot asks for zero import, not for export.
-func importBudget(limit, energy float64, elapsed time.Duration) float64 {
-	// floor the time left, the battery needs it to follow
-	remaining := max(tariff.SlotDuration-elapsed, gridImportLag)
-	budget := (limit*tariff.SlotDuration.Hours() - energy*1e3) / remaining.Hours()
-
-	// the budget only lowers the limit, export does not pay back import
-	return min(limit, max(budget, 0))
-}
-
-// gridImportBudget returns the grid import allowed now by the grid import limit, false without limit
-func (site *Site) gridImportBudget() (float64, bool) {
-	limit := site.GetGridImportLimit()
-	if limit <= 0 {
-		return 0, false
-	}
-
-	if c, ok := site.collectors[site.Meters.GridMeterRef]; ok {
-		if energy, elapsed, ok := c.SlotEnergy(); ok {
-			return importBudget(limit, energy, elapsed), true
-		}
-	}
-
-	return limit, true
-}
-
 // batteryChargeBounds returns the signed grid charge power range (positive charges) of the power controlled
 // batteries, whose measured power is own (positive discharges). The upper bound is the charge limit, lowered to the
-// import headroom of the battery circuit and its parents and to the slot's import budget, down to discharging as far
-// as they are exceeded. The lower bound is the discharge limit, raised to the export headroom of the circuit and its
-// parents. False when a limit cannot be measured.
+// import headroom of the battery circuit and its parents, down to discharging as far as it is exceeded. The root
+// circuit's import limit includes the grid import limit and its slot budget, there is no budget path of its own. The
+// lower bound is the discharge limit, raised to the export headroom of the circuit and its parents. False when a
+// limit cannot be measured.
 func (site *Site) batteryChargeBounds(chargeLimit, dischargeLimit, own float64) (lo, hi float64, ok bool) {
 	state := site.state()
 
@@ -156,11 +123,6 @@ func (site *Site) batteryChargeBounds(chargeLimit, dischargeLimit, own float64) 
 		if current := c.ValidateSignedCurrent(oldCurrent, grid.PowerToCurrent(lo, phases)); current > grid.PowerToCurrent(lo, phases) {
 			lo = grid.CurrentToPower(current, phases)
 		}
-	}
-
-	if budget, ok := site.gridImportBudget(); ok {
-		// the batteries' own draw is part of the measured grid power
-		hi = min(hi, budget-state.gridPower-own)
 	}
 
 	hi = max(hi, -dischargeLimit)

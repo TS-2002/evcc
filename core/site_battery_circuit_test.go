@@ -436,12 +436,12 @@ func TestBatteryMixedBudgetNoShift(t *testing.T) {
 		},
 		batteryMode:        api.BatteryCharge,
 		batteryModeApplied: map[string]api.BatteryMode{"mode": api.BatteryCharge},
-		gridImportLimit:    5000,
 		metersValid:        true,
 		siteState: siteState{gridPower: 6000, battery: types.BatteryState{
 			Power: -5000, Devices: []types.Measurement{{}, {Power: -5000}},
 		}},
 	}
+	withGridImportLimit(t, site, meteredCircuit(t, ctrl, 6000), 5000)
 
 	site.updateBatteryMode(true, false, api.Rate{})
 	assert.True(t, site.batteryModeOnlyStopped)

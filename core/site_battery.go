@@ -62,8 +62,34 @@ func (site *Site) fromTo(requested, m api.BatteryMode) bool {
 	return requested == m || requested == api.BatteryUnknown && site.batteryMode == m
 }
 
+// recordBatteryDischarge records the measured discharge of the power controlled batteries in their circuit: it
+// relieves the import limit for loadpoints, never the fuse (T4). An unreadable battery counts with its discharge
+// limit, a failed read reports 0 W.
+func (site *Site) recordBatteryDischarge() {
+	c := site.batteryCircuit()
+	if c == nil {
+		return
+	}
+
+	power := site.powerBatteries()
+	if len(power) == 0 {
+		return
+	}
+
+	discharge := max(0, site.batteriesPower(power))
+	if state := site.state(); state.batteryFailed {
+		_, discharge = sumLimits(power)
+	}
+
+	if discharge > 0 {
+		c.SetBatteryDischarge(discharge, grid.PowerToCurrent(discharge, site.batteryPhaseCount()))
+	}
+}
+
 // updateBatteryMode applies the required battery mode
 func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive bool, rate api.Rate) {
+	site.recordBatteryDischarge()
+
 	batteryMode := site.requiredBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
 
 	// grid charging no longer requested, forget the last load management stop
@@ -89,8 +115,8 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 		batteryMode = api.BatteryNormal
 	}
 
-	// load management: power controlled batteries charge with exactly the headroom of the circuit and the
-	// slot's import budget, down to 0 W and to discharging when the circuit or the budget is exceeded. An
+	// load management: power controlled batteries charge with exactly the headroom of the circuit, whose import
+	// limit includes the grid import limit and its slot budget, down to 0 W and to discharging when it is exceeded. An
 	// external power setpoint is followed as far as that limit allows. Without a valid measurement they are
 	// released to normal, the device controls itself again. Batteries without a setpoint keep the start/stop
 	// gate, released to normal instead of holddischarge. Mixed with power controlled batteries they pass the gate
@@ -325,18 +351,7 @@ func (site *Site) batteryChargeExceedsCircuit(bb []batteryLimits, charging bool,
 			site.batteryChargeStopPower = charge
 		}
 		site.log.DEBUG.Printf("battery mode: circuit %s over limit (%.0fW/%.0fW, %.3gA/%.3gA), no charging, stopped at %.0fW",
-			over.GetTitle(), over.GetChargePower(), over.GetMaxPower(), over.GetMaxPhaseCurrent(), over.GetMaxCurrent(), site.batteryChargeStopPower)
-		return true
-	}
-
-	// the slot budget, like the circuit: stop when over it by more than the yield
-	budget, hasBudget := site.gridImportBudget()
-	gridPower := site.state().gridPower - yield
-	if hasBudget && charging && gridPower > budget {
-		if charge := -site.batteriesPower(bb); charge > 0 {
-			site.batteryChargeStopPower = charge
-		}
-		site.log.DEBUG.Printf("battery mode: import budget exceeded (%.0fW/%.0fW), no charging, stopped at %.0fW", gridPower, budget, site.batteryChargeStopPower)
+			over.GetTitle(), over.GetChargePower(), over.ImportLimit(), over.GetMaxPhaseCurrent(), over.GetMaxCurrent(), site.batteryChargeStopPower)
 		return true
 	}
 
@@ -350,11 +365,6 @@ func (site *Site) batteryChargeExceedsCircuit(bb []batteryLimits, charging bool,
 	}
 	if power == 0 {
 		return false
-	}
-
-	if hasBudget && budget-gridPower < power {
-		site.log.DEBUG.Printf("battery mode: import budget headroom %.0fW < %.0fW, don't start charging", budget-gridPower, power)
-		return true
 	}
 
 	if c == nil {

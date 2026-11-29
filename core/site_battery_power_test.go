@@ -12,6 +12,7 @@ import (
 	"github.com/evcc-io/evcc/util/config"
 	"github.com/evcc-io/evcc/util/grid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
 
@@ -57,11 +58,23 @@ func powerCircuitFunc(ctrl *gomock.Controller, power func() float64) *api.MockCi
 	c.EXPECT().ValidateSignedCurrent(gomock.Any(), gomock.Any()).DoAndReturn(func(_, new float64) float64 { return new }).AnyTimes()
 	c.EXPECT().Blind().DoAndReturn(func() bool { return power() >= math.MaxFloat64/2 }).AnyTimes()
 	c.EXPECT().Reserve(gomock.Any(), gomock.Any()).AnyTimes()
+	c.EXPECT().SetBatteryDischarge(gomock.Any(), gomock.Any()).AnyTimes()
 	return c
 }
 
-// TestBatteryGridChargePower guards that a power controlled battery takes exactly the headroom of the circuit
-// and the slot's import budget, down to 0 W and to discharging, and is released to normal only when blind
+// withGridImportLimit attaches the grid import limit to the root circuit, metered by the grid meter, for an hour
+func withGridImportLimit(t *testing.T, site *Site, c api.Circuit, power float64) {
+	t.Helper()
+
+	site.circuit = c
+	site.circuitOnGridMeter = true
+	c.SetImportLimiter(gridImportTarget{site}, gridImportSlotBudget{site})
+	require.NoError(t, site.SetGridImportLimit(power, time.Now().Add(time.Hour)))
+}
+
+// TestBatteryGridChargePower guards that a power controlled battery takes exactly the headroom of the circuit,
+// whose import limit includes the grid import limit, down to 0 W and to discharging, and is released to normal only
+// when blind
 func TestBatteryGridChargePower(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -76,8 +89,9 @@ func TestBatteryGridChargePower(t *testing.T) {
 		{"no headroom holds 0 W", 13000, 0, 13000, false, 0},
 		{"overloaded circuit discharges", 15000, 0, 15000, false, 2000},
 		{"discharge limited", 30000, 0, 30000, false, 3000},
-		{"import limit without circuit", 0, 5000, 6000, false, -2000},
-		{"circuit tighter than import limit", 9500, 8000, 6000, false, -3500},
+		{"import limit on the root circuit", 6000, 5000, 6000, false, -2000},
+		{"import limit tighter than the circuit", 6000, 7000, 6000, false, -4000},
+		{"import limit exceeded discharges", 9000, 5000, 9000, false, 1000},
 		{"blind circuit releases", math.MaxFloat64, 0, 0, false, math.NaN()},
 		{"meter error releases", 8000, 0, 8000, true, math.NaN()},
 	} {
@@ -87,15 +101,17 @@ func TestBatteryGridChargePower(t *testing.T) {
 			bat, batCon, batPow := powerBattery(ctrl)
 
 			site := &Site{
-				log:             util.NewLogger("foo"),
-				batteryMeters:   []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
-				batteryMode:     api.BatteryNormal,
-				gridImportLimit: tc.importLimit,
-				metersValid:     !tc.invalid,
-				siteState:       siteState{gridPower: tc.gridPower, battery: types.BatteryState{Power: -3000}},
+				log:           util.NewLogger("foo"),
+				batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+				batteryMode:   api.BatteryNormal,
+				metersValid:   !tc.invalid,
+				siteState:     siteState{gridPower: tc.gridPower, battery: types.BatteryState{Power: -3000}},
 			}
 
-			if tc.circuitPower != 0 {
+			switch {
+			case tc.importLimit > 0:
+				withGridImportLimit(t, site, meteredCircuit(t, ctrl, tc.circuitPower), tc.importLimit)
+			case tc.circuitPower != 0:
 				site.circuit = powerCircuit(ctrl, tc.circuitPower)
 			}
 

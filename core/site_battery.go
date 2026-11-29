@@ -214,8 +214,8 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 	}
 
 	// NOTE: applyBatteryMode is always called when charge or discharge mode is active to
-	// validate max soc / min soc reserve
-	if modeChanged := batteryMode != api.BatteryUnknown; modeChanged || site.batteryMode == api.BatteryCharge || site.batteryMode == api.BatteryDischarge || site.batteryPowerOverride {
+	// validate max soc / min soc reserve, and while a mode other than normal is held to confirm it
+	if modeChanged := batteryMode != api.BatteryUnknown; modeChanged || site.batteryMode == api.BatteryCharge || site.batteryMode == api.BatteryDischarge || site.batteryPowerOverride || site.batteryModeHeld() {
 		if err := site.applyBatteryMode(batteryMode); err == nil {
 			if modeChanged {
 				site.SetBatteryMode(batteryMode)
@@ -496,6 +496,9 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 		site.batteryModeApplied = make(map[string]api.BatteryMode)
 	}
 
+	// the guard's interventions bound what the cycle writes for their hold, the guard learns what was written
+	interventions, guardEnded := site.guardInterventions()
+
 	devices := site.state().battery.Devices
 	measurement := func(i int) types.Measurement {
 		if i < len(devices) {
@@ -529,7 +532,18 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 
 		b, isPower := limits[dev.Config().Name]
 
+		// released by the guard: no power control for its hold
+		iv := interventions[dev.Config().Name]
+		if iv != nil && iv.Normal() {
+			isPower = false
+		}
+
 		deviceMode := mode
+
+		// the guard's intervention ended: the site mode applies anew, the guard changed the device behind it
+		if deviceMode == api.BatteryUnknown && guardEnded[dev.Config().Name] {
+			deviceMode = site.batteryMode
+		}
 
 		// power control outside grid charging, the site mode applies to the batteries without power setpoint
 		if isPower && override {
@@ -539,6 +553,11 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 		// batteries without power setpoint mixed with power controlled ones, see updateBatteryMode
 		if !isPower && fromToCharge && site.batteryModeOnlyMode != api.BatteryUnknown {
 			deviceMode = site.batteryModeOnlyMode
+		}
+
+		// released by the guard: only a mode that lowers the load in its direction, else normal
+		if iv != nil && !iv.Allows(deviceMode) {
+			deviceMode = api.BatteryNormal
 		}
 
 		// hold at the soc bound of the requested mode (max soc for charge, min soc reserve for grid discharge)
@@ -591,16 +610,23 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 			if bpc, ok := api.Cap[api.BatteryPowerController](meter); ok {
 				// entering power control: normal ends a running mode watchdog and restores the device's power caps
 				if site.batteryModeApplied[name] != api.BatteryCharge {
-					if err := batCtrl.SetBatteryMode(api.BatteryNormal); err != nil && !errors.Is(err, api.ErrNotAvailable) {
+					if err := site.batteryModeSetter(name, batCtrl).SetBatteryMode(api.BatteryNormal); err != nil && !errors.Is(err, api.ErrNotAvailable) {
 						return err
 					}
 					delete(site.batteryPowerWritten, name)
 				}
 
+				// the guard's setpoint is a bound for its hold: no more charging after an import, no more discharging
+				// after an export intervention. The writer bounds the write itself again, an intervention may land
+				// in between.
+				if w, ok := site.batteryWriters[name]; ok {
+					share = -w.Bound(-share)
+				}
+
 				// charge setpoint before this cycle, none when entering power control
 				previous, hasPrevious := site.batteryPowerWritten[name]
 
-				written, err := site.writeBatteryPower(name, bpc, -share, time.Now())
+				written, err := site.writeBatteryPower(name, site.batteryPowerSetter(name, bpc), -share, time.Now())
 				if err != nil {
 					// the device's state is unknown: the next cycle enters power control anew, normal first,
 					// then the setpoint with its whole charge reserved
@@ -637,8 +663,11 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 			}
 		}
 
+		// the mode applied before stays, a leased one is confirmed below
 		if deviceMode == api.BatteryUnknown {
-			continue
+			if deviceMode = site.batteryModeApplied[name]; !batteryModeLeased(deviceMode) {
+				continue
+			}
 		}
 
 		// an unsupported mode falls back to the closest supported one instead of leaving the battery in the mode applied before
@@ -647,9 +676,23 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 			continue
 		}
 
-		// don't re-apply the mode the battery is already in
+		// don't re-apply the mode the battery is already in. A leased mode is confirmed instead, it holds only while
+		// the cycle confirms it; expired, it is applied anew.
 		if applyMode == site.batteryModeApplied[name] {
-			continue
+			conf, ok := api.Cap[api.BatteryModeConfirmer](meter)
+			if !ok || !batteryModeLeased(applyMode) {
+				continue
+			}
+
+			err := site.batteryModeConfirmer(name, conf).ConfirmBatteryMode()
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, api.ErrBatteryModeExpired) {
+				return err
+			}
+
+			site.log.WARN.Printf("battery %s: mode %s expired, applying anew", deviceTitleOrName(dev), applyMode)
 		}
 
 		if applyMode != deviceMode {
@@ -657,7 +700,7 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 		}
 		deviceMode = applyMode
 
-		if err := batCtrl.SetBatteryMode(deviceMode); err != nil {
+		if err := site.batteryModeSetter(name, batCtrl).SetBatteryMode(deviceMode); err != nil {
 			if !errors.Is(err, api.ErrNotAvailable) {
 				return err
 			}
@@ -730,5 +773,23 @@ func (site *Site) evFastChargingActive() bool {
 		}
 	}
 
+	return false
+}
+
+// batteryModeLeased reports whether a mode holds only while the cycle confirms it: every mode but normal
+func batteryModeLeased(mode api.BatteryMode) bool {
+	return mode != api.BatteryNormal && mode != api.BatteryUnknown
+}
+
+// batteryModeHeld reports whether the site or a battery is in a leased mode, which the cycle confirms each cycle
+func (site *Site) batteryModeHeld() bool {
+	if batteryModeLeased(site.batteryMode) {
+		return true
+	}
+	for _, mode := range site.batteryModeApplied {
+		if batteryModeLeased(mode) {
+			return true
+		}
+	}
 	return false
 }

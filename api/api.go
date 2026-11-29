@@ -7,7 +7,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryPowerController,BatterySocLimiter,Circuit,ConsumptionLimiter,Dimmer,HEMS,Tariff
+//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryModeConfirmer,BatteryPowerController,BatteryPowerOverrider,BatterySocLimiter,Circuit,ConsumptionLimiter,Dimmer,HEMS,Tariff
 
 // Meter provides total active power in W
 type Meter interface {
@@ -100,6 +100,22 @@ type BatteryController interface {
 // holds. Any battery mode ends the setpoint, SetBatteryMode(BatteryNormal) hands control back to the device.
 type BatteryPowerController interface {
 	SetBatteryPower(power float64) error
+}
+
+// BatteryModeConfirmer optionally holds a battery mode other than normal only while the control cycle confirms it.
+// evcc confirms each cycle the mode stays unchanged. Not confirmed for the timeout of the battery power setpoint
+// (default three control cycles) it expires: the meter sets BatteryNormal at once, retried until it succeeds, and the
+// next confirmation returns ErrBatteryModeExpired once. A hanging cycle neither keeps a device watchdog rewriting a
+// forced mode nor leaves a held mode behind.
+type BatteryModeConfirmer interface {
+	ConfirmBatteryMode() error
+}
+
+// BatteryPowerOverrider optionally changes a held battery power setpoint without confirming it, for a fast guard
+// beside the control cycle. It never extends the setpoint's timeout. Without a held setpoint it writes nothing and
+// returns ErrBatteryPowerExpired: the device controls itself.
+type BatteryPowerOverrider interface {
+	OverrideBatteryPower(power float64) error
 }
 
 // Charger provides current charging status and enable/disable charging

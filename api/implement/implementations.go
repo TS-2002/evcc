@@ -56,6 +56,21 @@ func (i *iBatteryController) SetBatteryMode(p0 api.BatteryMode) error {
 	return i.batteryController1(p0)
 }
 
+func BatteryModeConfirmer(batteryModeConfirmer0 func() error) api.BatteryModeConfirmer {
+	if batteryModeConfirmer0 == nil {
+		return nil
+	}
+	return &iBatteryModeConfirmer{batteryModeConfirmer0}
+}
+
+type iBatteryModeConfirmer struct {
+	batteryModeConfirmer0 func() error
+}
+
+func (i *iBatteryModeConfirmer) ConfirmBatteryMode() error {
+	return i.batteryModeConfirmer0()
+}
+
 func BatteryPowerController(batteryPowerController0 func(float64) error) api.BatteryPowerController {
 	if batteryPowerController0 == nil {
 		return nil
@@ -69,6 +84,21 @@ type iBatteryPowerController struct {
 
 func (i *iBatteryPowerController) SetBatteryPower(p0 float64) error {
 	return i.batteryPowerController0(p0)
+}
+
+func BatteryPowerOverrider(batteryPowerOverrider0 func(float64) error) api.BatteryPowerOverrider {
+	if batteryPowerOverrider0 == nil {
+		return nil
+	}
+	return &iBatteryPowerOverrider{batteryPowerOverrider0}
+}
+
+type iBatteryPowerOverrider struct {
+	batteryPowerOverrider0 func(float64) error
+}
+
+func (i *iBatteryPowerOverrider) OverrideBatteryPower(p0 float64) error {
+	return i.batteryPowerOverrider0(p0)
 }
 
 func BatteryPowerLimiter(batteryPowerLimiter0 func() (float64, float64, error)) api.BatteryPowerLimiter {

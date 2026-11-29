@@ -52,6 +52,10 @@ type Circuit struct {
 
 	currentUpdated time.Time
 	powerUpdated   time.Time
+
+	guard          *GuardConfig // fast guard, nil = off
+	lastMaxPower   *float64     // dynamic limits as the cycle read them last, for the guard
+	lastMaxCurrent *float64
 }
 
 func init() {
@@ -70,6 +74,7 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.C
 		GetMaxCurrent  *plugin.Config // dynamic max allowed current
 		GetMaxPower    *plugin.Config // dynamic max allowed power
 		Timeout        time.Duration  // timeout between meter updates
+		Guard          any            // fast guard: unset or true = on with defaults, false = off, or its settings
 	}{
 		Timeout: time.Minute,
 	}
@@ -98,6 +103,13 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.C
 	}
 
 	circuit.SetMaxExportPower(cc.MaxExportPower)
+
+	if circuit.guard, err = guardConfig(cc.Guard, meter != nil); err != nil {
+		return nil, fmt.Errorf("guard: %w", err)
+	}
+	if cc.Guard != nil && cc.Guard != false && meter == nil {
+		circuit.log.WARN.Printf("guard of circuit %s requires a meter, disabled", cc.Title)
+	}
 
 	circuit.getMaxPower, err = cc.GetMaxPower.FloatGetter(ctx)
 	if err != nil {
@@ -393,6 +405,7 @@ func (c *Circuit) Update(loadpoints []api.CircuitLoad) (err error) {
 	c.mu.Lock()
 	c.reservedPower, c.reservedCurrent = 0, 0
 	c.dischargePower, c.dischargeCurrent = 0, 0
+	c.lastMaxPower, c.lastMaxCurrent = new(maxPower), new(maxCurrent)
 	c.mu.Unlock()
 
 	defer func() {

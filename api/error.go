@@ -41,6 +41,10 @@ var ErrUnsupportedPlatform = permanent("unsupported platform")
 // handed back to the device. The next setpoint enters power control anew.
 var ErrBatteryPowerExpired = errors.New("battery power setpoint expired")
 
+// ErrBatteryModeExpired indicates that a forced battery mode expired without confirmation and control was handed
+// back to the device. The core applies the mode anew.
+var ErrBatteryModeExpired = errors.New("battery mode expired")
+
 // ErrMustRetry indicates that a rate-limited operation should be retried
 var ErrMustRetry = errors.New("must retry")
 

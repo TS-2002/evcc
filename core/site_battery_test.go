@@ -802,3 +802,88 @@ func TestEvFastChargingActiveDisabledLoadpoint(t *testing.T) {
 
 	assert.False(t, site.evFastChargingActive())
 }
+
+// TestBatteryModeConfirmed guards N12: a mode other than normal is confirmed each cycle instead of being skipped, so it
+// holds only while the cycle runs. Expired, it is applied anew in the same cycle.
+func TestBatteryModeConfirmed(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	batCon := batteryControllerMock(ctrl)
+	conf := api.NewMockBatteryModeConfirmer(ctrl)
+
+	var bat api.Meter = &struct {
+		api.Meter
+		api.Battery
+		api.BatteryController
+		api.BatteryModeConfirmer
+		api.BatterySocLimiter
+	}{
+		Battery:              api.NewMockBattery(ctrl),
+		BatteryController:    batCon,
+		BatteryModeConfirmer: conf,
+		BatterySocLimiter:    api.NewMockBatterySocLimiter(ctrl),
+	}
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+	}
+	site.battery.Devices = []types.Measurement{batteryMeasurement(50, 0, 80)}
+
+	gomock.InOrder(
+		batCon.EXPECT().SetBatteryMode(api.BatteryCharge),
+		conf.EXPECT().ConfirmBatteryMode().Return(nil),
+		conf.EXPECT().ConfirmBatteryMode().Return(api.ErrBatteryModeExpired),
+		batCon.EXPECT().SetBatteryMode(api.BatteryCharge),
+		conf.EXPECT().ConfirmBatteryMode().Return(nil),
+	)
+
+	for range 4 {
+		site.updateBatteryMode(true, false, api.Rate{}, 0)
+	}
+
+	// max soc reached: holddischarge is applied once and confirmed like any mode but normal
+	site.battery.Devices = []types.Measurement{batteryMeasurement(90, 0, 80)}
+	batCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
+	conf.EXPECT().ConfirmBatteryMode().Return(nil).Times(2)
+
+	for range 3 {
+		site.updateBatteryMode(true, false, api.Rate{}, 0)
+	}
+}
+
+// TestBatteryHoldModeConfirmed guards that a site in a holding mode reaches the battery each cycle to confirm it: a
+// hanging cycle must not leave the battery held, it would never cover the house again
+func TestBatteryHoldModeConfirmed(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	batCon := batteryControllerMock(ctrl)
+	conf := api.NewMockBatteryModeConfirmer(ctrl)
+
+	var bat api.Meter = &struct {
+		api.Meter
+		api.BatteryController
+		api.BatteryModeConfirmer
+	}{
+		BatteryController:    batCon,
+		BatteryModeConfirmer: conf,
+	}
+
+	site := &Site{
+		log:                util.NewLogger("foo"),
+		batteryMeters:      []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:        api.BatteryHoldDischarge,
+		batteryModeApplied: map[string]api.BatteryMode{"bat": api.BatteryHoldDischarge},
+	}
+
+	conf.EXPECT().ConfirmBatteryMode().Return(nil).Times(3)
+	for range 3 {
+		site.applyBatteryMode(api.BatteryUnknown)
+	}
+	assert.True(t, site.batteryModeHeld())
+
+	site.batteryMode = api.BatteryNormal
+	site.batteryModeApplied["bat"] = api.BatteryNormal
+	assert.False(t, site.batteryModeHeld())
+}

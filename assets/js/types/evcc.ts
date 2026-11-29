@@ -497,6 +497,28 @@ export interface Circuit {
   maxPower?: number;
   /** Maximum allowed current in A. */
   maxCurrent?: number;
+  /** Fast guard of the circuit, missing when it is off. */
+  guard?: CircuitGuard;
+}
+
+export interface CircuitGuard {
+  /** Share above the limit before the guard acts, 0.1 = 10 %. */
+  margin: number;
+  /** No measurement for longer than the guard timeout, the batteries are released to normal. */
+  blind?: boolean;
+  /** Last intervention of the guard. */
+  lastIntervention?: CircuitGuardIntervention;
+}
+
+export interface CircuitGuardIntervention {
+  /** Time of the intervention. */
+  at: string;
+  /** Load the guard lowered: import, export or release. */
+  direction: string;
+  /** Power over the limit in W. */
+  excess: number;
+  /** Devices lowered and what they were set to. */
+  devices: string[];
 }
 
 export interface Entity<C = never> {

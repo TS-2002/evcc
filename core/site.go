@@ -16,6 +16,7 @@ import (
 	"github.com/evcc-io/evcc/cmd/shutdown"
 	"github.com/evcc-io/evcc/core/circuit"
 	"github.com/evcc-io/evcc/core/coordinator"
+	"github.com/evcc-io/evcc/core/guard"
 	"github.com/evcc-io/evcc/core/keys"
 	"github.com/evcc-io/evcc/core/loadpoint"
 	"github.com/evcc-io/evcc/core/metrics"
@@ -132,6 +133,9 @@ type Site struct {
 	batteryModeOnlyStopped   bool                            // Batteries without power setpoint stopped grid charging, mixed with power controlled ones
 	batteryModeOnlyMode      api.BatteryMode                 // Mode of batteries without power setpoint mixed with power controlled ones, unknown = site mode
 	batteryCircuitRef        api.Circuit                     // Circuit the controllable batteries sit in, nil = root circuit
+	guard                    *guard.Guard                    // fast guard over the circuits, nil without
+	batteryWriters           map[string]*guard.Writer        // write path per battery shared with the guard, nil without guard
+	guardActive              map[string]bool                 // batteries with a running guard intervention
 	batteryPowerOverride     bool                            // Power controlled batteries run in power control outside grid charging (peak cover, discharge lock)
 	batteryPeakCover         bool                            // Power controlled batteries cover the import over the grid import limit
 	batteryPeakIdle          int                             // Cycles the peak cover has not discharged
@@ -371,6 +375,9 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 	}); err != nil {
 		return err
 	}
+
+	// fast guard per circuit, after the batteries and their circuit
+	site.configureGuards()
 
 	// additional meters used only for monitoring
 	mm, err = activeMeters(site.Meters.ExtMetersRef)
@@ -1677,6 +1684,9 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 	if site.IsConfigured() {
 		go site.loopLoadpoints(loadpointChan)
 	}
+
+	// the guard runs beside the cycle and never waits for it
+	site.runGuard(stopC)
 
 	site.update(<-loadpointChan) // start immediately
 

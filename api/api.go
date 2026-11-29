@@ -7,7 +7,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryPowerController,BatterySocLimiter,Circuit,ConsumptionLimiter,Dimmer,HEMS,Tariff
+//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryModeConfirmer,BatteryPowerController,BatterySocLimiter,Circuit,ConsumptionLimiter,Dimmer,HEMS,Tariff
 
 // Meter provides total active power in W
 type Meter interface {
@@ -100,6 +100,15 @@ type BatteryController interface {
 // holds. Any battery mode ends the setpoint, SetBatteryMode(BatteryNormal) hands control back to the device.
 type BatteryPowerController interface {
 	SetBatteryPower(power float64) error
+}
+
+// BatteryModeConfirmer optionally holds a forced battery mode (charge, discharge) only while the control cycle
+// confirms it. evcc confirms each cycle the mode stays unchanged. Not confirmed for the timeout of the battery power
+// setpoint (default three control cycles) it expires: the meter sets BatteryNormal at once, retried until it
+// succeeds, and the next confirmation returns ErrBatteryModeExpired once. A hanging cycle never keeps a device
+// watchdog rewriting the forced mode.
+type BatteryModeConfirmer interface {
+	ConfirmBatteryMode() error
 }
 
 // Charger provides current charging status and enable/disable charging

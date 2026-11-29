@@ -802,3 +802,52 @@ func TestEvFastChargingActiveDisabledLoadpoint(t *testing.T) {
 
 	assert.False(t, site.evFastChargingActive())
 }
+
+// TestBatteryModeConfirmed guards N12: a forced mode is confirmed each cycle instead of being skipped, so it holds
+// only while the cycle runs. Expired, it is applied anew in the same cycle. Holding modes are not confirmed.
+func TestBatteryModeConfirmed(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	batCon := batteryControllerMock(ctrl)
+	conf := api.NewMockBatteryModeConfirmer(ctrl)
+
+	var bat api.Meter = &struct {
+		api.Meter
+		api.Battery
+		api.BatteryController
+		api.BatteryModeConfirmer
+		api.BatterySocLimiter
+	}{
+		Battery:              api.NewMockBattery(ctrl),
+		BatteryController:    batCon,
+		BatteryModeConfirmer: conf,
+		BatterySocLimiter:    api.NewMockBatterySocLimiter(ctrl),
+	}
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+	}
+	site.battery.Devices = []types.Measurement{batteryMeasurement(50, 0, 80)}
+
+	gomock.InOrder(
+		batCon.EXPECT().SetBatteryMode(api.BatteryCharge),
+		conf.EXPECT().ConfirmBatteryMode().Return(nil),
+		conf.EXPECT().ConfirmBatteryMode().Return(api.ErrBatteryModeExpired),
+		batCon.EXPECT().SetBatteryMode(api.BatteryCharge),
+		conf.EXPECT().ConfirmBatteryMode().Return(nil),
+	)
+
+	for range 4 {
+		site.updateBatteryMode(true, false, api.Rate{}, 0)
+	}
+
+	// max soc reached: holddischarge is applied once and not confirmed
+	site.battery.Devices = []types.Measurement{batteryMeasurement(90, 0, 80)}
+	batCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
+
+	for range 3 {
+		site.updateBatteryMode(true, false, api.Rate{}, 0)
+	}
+}

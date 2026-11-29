@@ -637,8 +637,11 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 			}
 		}
 
+		// the mode applied before stays, a forced one is confirmed below
 		if deviceMode == api.BatteryUnknown {
-			continue
+			if deviceMode = site.batteryModeApplied[name]; !batteryModeForced(deviceMode) {
+				continue
+			}
 		}
 
 		// an unsupported mode falls back to the closest supported one instead of leaving the battery in the mode applied before
@@ -647,9 +650,23 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 			continue
 		}
 
-		// don't re-apply the mode the battery is already in
+		// don't re-apply the mode the battery is already in. A forced mode is confirmed instead, it holds only while
+		// the cycle confirms it; expired, it is applied anew.
 		if applyMode == site.batteryModeApplied[name] {
-			continue
+			conf, ok := api.Cap[api.BatteryModeConfirmer](meter)
+			if !ok || !batteryModeForced(applyMode) {
+				continue
+			}
+
+			err := conf.ConfirmBatteryMode()
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, api.ErrBatteryModeExpired) {
+				return err
+			}
+
+			site.log.WARN.Printf("battery %s: mode %s expired, applying anew", deviceTitleOrName(dev), applyMode)
 		}
 
 		if applyMode != deviceMode {
@@ -731,4 +748,9 @@ func (site *Site) evFastChargingActive() bool {
 	}
 
 	return false
+}
+
+// batteryModeForced reports whether a mode forces the battery to charge or discharge
+func batteryModeForced(mode api.BatteryMode) bool {
+	return mode == api.BatteryCharge || mode == api.BatteryDischarge
 }

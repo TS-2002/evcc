@@ -69,9 +69,16 @@ func runMeter(cmd *cobra.Command, args []string) {
 				}
 			}
 
+			// a forced mode expires without confirmation, confirm it like the control cycle while waiting
 			if d, err := cmd.Flags().GetDuration(flagBatteryModeWait); d > 0 && err == nil {
 				log.INFO.Println("waiting for:", d)
-				time.Sleep(d)
+				waitConfirming(d, func() {
+					if b, ok := api.Cap[api.BatteryModeConfirmer](v); ok {
+						if err := b.ConfirmBatteryMode(); err != nil {
+							log.FATAL.Fatalln("confirm battery mode:", err)
+						}
+					}
+				})
 			}
 		}
 	}
@@ -99,19 +106,7 @@ func runMeter(cmd *cobra.Command, args []string) {
 		// the setpoint expires without confirmation, confirm it like the control cycle while waiting
 		if d, err := cmd.Flags().GetDuration(flagBatteryModeWait); d > 0 && err == nil {
 			log.INFO.Println("waiting for:", d)
-
-			tick := time.NewTicker(5 * time.Second)
-			defer tick.Stop()
-
-			for end := time.After(d); ; {
-				select {
-				case <-tick.C:
-					setPower()
-					continue
-				case <-end:
-				}
-				break
-			}
+			waitConfirming(d, setPower)
 		}
 	}
 
@@ -149,5 +144,20 @@ func runMeter(cmd *cobra.Command, args []string) {
 	} else if ok, _ := cmd.Flags().GetBool(flagHeartbeat); ok {
 		log.INFO.Println("running heartbeat (if any) until interrupted (Ctrl-C to stop)")
 		time.Sleep(time.Hour)
+	}
+}
+
+// waitConfirming waits for d and confirms a battery setpoint or forced mode every 5s, as the control cycle would
+func waitConfirming(d time.Duration, confirm func()) {
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+
+	for end := time.After(d); ; {
+		select {
+		case <-tick.C:
+			confirm()
+		case <-end:
+			return
+		}
 	}
 }

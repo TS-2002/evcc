@@ -646,7 +646,9 @@ render: |
         default:
           source: error
           error: ErrNotAvailable
-      # single watchdog wraps the ENTIRE 47100 lifecycle, not just case 3
+      # single watchdog wraps the ENTIRE 47100 lifecycle, not just case 3. The meter ends a
+      # forced mode that evcc's control cycle no longer confirms (timeout of the power
+      # setpoint, default 3 cycles) by writing normal, the watchdog then stops rewriting it.
       - source: watchdog
         timeout: 60s # re-write every timeout/2
         reset: [1, 2, 4]

@@ -112,6 +112,7 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		// a mode ends a power setpoint
 		var (
 			refresher *batteryPowerRefresher
+			modeLease *batteryLease[api.BatteryMode]
 			setMode   func(api.BatteryMode) error
 		)
 
@@ -156,12 +157,30 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return modeS(int64(mode))
 			}
 
+			// a forced mode holds only while the control cycle confirms it, with the timeout of the power setpoint
+			timeout := cc.BatteryPowerTimeout
+			if cc.BatteryPower == nil || timeout <= 0 {
+				timeout = batteryPowerTimeoutCycles * getControlInterval()
+				if cc.BatteryPowerFallback > 0 {
+					timeout = min(timeout, cc.BatteryPowerFallback)
+				}
+			}
+
+			modeLease = newBatteryModeLease(ctx, setMode, func() error {
+				return setMode(api.BatteryNormal)
+			}, timeout)
+
 			implement.Has(m, implement.BatteryController(implement.BatteryModes(modes...), func(mode api.BatteryMode) error {
 				if refresher != nil {
 					refresher.Stop()
 				}
+				if batteryModeForced(mode) {
+					return modeLease.Set(mode)
+				}
+				modeLease.Stop()
 				return setMode(mode)
 			}))
+			implement.Has(m, implement.BatteryModeConfirmer(modeLease.Confirm))
 
 		case limitController != nil:
 			implement.Has(m, implement.BatteryController(batteryModesSocLimit, limitController))
@@ -191,7 +210,11 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return setMode(api.BatteryNormal)
 			}, cc.BatteryPowerRefresh, timeout)
 
-			implement.Has(m, implement.BatteryPowerController(refresher.SetBatteryPower))
+			// a setpoint ends a forced mode
+			implement.Has(m, implement.BatteryPowerController(func(power float64) error {
+				modeLease.Stop()
+				return refresher.Set(power)
+			}))
 		} else if cc.BatteryPowerRefresh > 0 || cc.BatteryPowerTimeout > 0 || cc.BatteryPowerFallback > 0 {
 			return nil, errors.New("battery power refresh/timeout/fallback: requires batterypower")
 		}

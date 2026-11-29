@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/api/implement"
@@ -37,6 +38,11 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		BatteryMode           *plugin.Config // optional
 		BatteryModes          []string       // optional, modes supported by batteryMode if it cannot report them itself
 		BatteryPower          *plugin.Config // optional, requires batteryMode to hand control back
+		BatteryPowerRefresh   time.Duration  // optional, rewrites the power setpoint this often until batteryMode is set
+
+		// battery load management, read by the site
+		BatteryCircuit string `mapstructure:"circuit"` // optional, circuit the battery sits in
+		BatteryPhases  int    `mapstructure:"phases"`  // optional, 1 or 3
 	}
 
 	if err := util.DecodeOther(other, &cc); err != nil {
@@ -49,6 +55,10 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 	}
 	if cc.batterySocLimitsCtx.MaxSoc == nil {
 		cc.batterySocLimitsCtx.MaxSoc = 100
+	}
+
+	if cc.Soc == nil && (cc.BatteryCircuit != "" || cc.BatteryPhases != 0) {
+		return nil, errors.New("circuit and phases: require soc (battery)")
 	}
 
 	powerG, energyG, returnG, err := cc.Energy.Configure(ctx)
@@ -97,6 +107,9 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 
 		// limitSoc expresses normal/holddischarge/charge through the reserve soc (holddischarge uses the live soc),
 		// batteryMode switches the device's operating mode. Configured together the limit is written first.
+		// a mode ends the refresh of a power setpoint
+		var refresher *batteryPowerRefresher
+
 		var limitController func(api.BatteryMode) error
 		if cc.LimitSoc != nil {
 			limitSocS, err := cc.LimitSoc.FloatSetter(ctx, "limitSoc")
@@ -130,6 +143,9 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 			}
 
 			implement.Has(m, implement.BatteryController(implement.BatteryModes(modes...), func(mode api.BatteryMode) error {
+				if refresher != nil {
+					refresher.Stop()
+				}
 				if limitController != nil && slices.Contains(batteryModesSocLimit(), mode) {
 					if err := limitController(mode); err != nil {
 						return err
@@ -156,7 +172,14 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return nil, fmt.Errorf("battery power: %w", err)
 			}
 
+			if cc.BatteryPowerRefresh > 0 {
+				refresher = newBatteryPowerRefresher(ctx, powerS, cc.BatteryPowerRefresh)
+				powerS = refresher.SetBatteryPower
+			}
+
 			implement.Has(m, implement.BatteryPowerController(powerS))
+		} else if cc.BatteryPowerRefresh > 0 {
+			return nil, errors.New("battery power refresh: requires batterypower")
 		}
 
 		return m, nil

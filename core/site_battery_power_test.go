@@ -40,6 +40,8 @@ func powerCircuit(ctrl *gomock.Controller, power float64) *api.MockCircuit {
 // metered root circuit with a power limit of 10 kW, validating and reserving like the circuit
 func powerCircuitFunc(ctrl *gomock.Controller, power func() float64) *api.MockCircuit {
 	c := api.NewMockCircuit(ctrl)
+	c.EXPECT().GetParent().Return(nil).AnyTimes()
+	c.EXPECT().GetTitle().Return("root").AnyTimes()
 	c.EXPECT().HasMeter().Return(true).AnyTimes()
 	c.EXPECT().EffectiveMaxPower().Return(10000.0).AnyTimes()
 	c.EXPECT().GetChargePower().DoAndReturn(power).AnyTimes()
@@ -117,8 +119,7 @@ func TestBatteryGridChargePower(t *testing.T) {
 	}
 }
 
-// TestBatteryGridChargePowerWrites guards that the setpoint is written on change and refreshed before the
-// device fallback expires, not every cycle
+// TestBatteryGridChargePowerWrites guards that the setpoint is written on change only, not every cycle
 func TestBatteryGridChargePowerWrites(t *testing.T) {
 	ctrl := gomock.NewController(t)
 
@@ -152,11 +153,10 @@ func TestBatteryGridChargePowerWrites(t *testing.T) {
 	batPow.EXPECT().SetBatteryPower(-2000.0).Times(1)
 	site.updateBatteryMode(true, false, api.Rate{})
 
-	// old setpoint: refreshed
+	// unchanged for longer: not written again, refreshing before the device falls back is the meter's job
 	w := site.batteryPowerWritten["bat"]
-	w.at = w.at.Add(-batteryPowerRefresh)
+	w.at = w.at.Add(-time.Hour)
 	site.batteryPowerWritten["bat"] = w
-	batPow.EXPECT().SetBatteryPower(-2000.0).Times(1)
 	site.updateBatteryMode(true, false, api.Rate{})
 
 	ctrl.Finish()
@@ -180,9 +180,17 @@ func TestImportBudget(t *testing.T) {
 	}
 }
 
-// TestBatteryPowerShares guards the even split over several power controlled batteries
+// TestBatteryPowerShares guards the split by limits: charging by the charge limits, discharging by the discharge
+// limits, so a small battery never clamps and the total is reached (N3); evenly when no limit is known
 func TestBatteryPowerShares(t *testing.T) {
-	assert.Equal(t, map[string]float64{"a": 2000, "b": 2000}, batteryPowerShares([]string{"a", "b"}, 4000))
+	bb := []batteryLimits{{name: "a", charge: 6000, discharge: 6000}, {name: "b", charge: 3000, discharge: 2000}}
+
+	assert.Equal(t, map[string]float64{"a": 4000, "b": 2000}, batteryPowerShares(bb, 6000))
+	assert.Equal(t, map[string]float64{"a": -6000, "b": -2000}, batteryPowerShares(bb, -8000))
+	assert.Equal(t, map[string]float64{"a": 0, "b": 0}, batteryPowerShares(bb, 0))
+
+	unknown := []batteryLimits{{name: "a"}, {name: "b"}}
+	assert.Equal(t, map[string]float64{"a": 2000, "b": 2000}, batteryPowerShares(unknown, 4000))
 }
 
 // TestBatteryGridChargePowerReadFailed guards that a failed battery power read (reported as 0 W) releases to normal
@@ -328,13 +336,6 @@ func TestBatteryExternalPowerRejected(t *testing.T) {
 	site.batteryMeters = []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)}
 	nan := math.NaN()
 	assert.Error(t, site.SetBatteryPowerExternal(&nan))
-
-	// mixed batteries: a battery without a power setpoint would grid charge while the setpoint discharges
-	site.batteryMeters = append(site.batteryMeters, config.NewStaticDevice(config.Named{Name: "mode"}, api.Meter(&struct {
-		api.Meter
-		api.BatteryController
-	}{BatteryController: batteryControllerMock(ctrl)})))
-	assert.ErrorIs(t, site.SetBatteryPowerExternal(&p), ErrBatteryControlNotAvailable)
 }
 
 // TestBatteryExternalPowerWatchdog guards that external control expires after a minute and that a refresh right
@@ -565,7 +566,7 @@ func TestBatteryUnsignedCurrentsNoDischarge(t *testing.T) {
 		circuit:       c,
 	}
 
-	_, hi, ok := site.batteryChargeBounds(5000, 3000)
+	_, hi, ok := site.batteryChargeBounds(5000, 3000, site.state().battery.Power)
 	assert.True(t, ok)
 	assert.GreaterOrEqual(t, hi, 0.0)
 
@@ -602,14 +603,6 @@ func TestBatteryReservesOnRaiseOnly(t *testing.T) {
 	assert.Equal(t, 3000.0, c.ValidatePower(0, 11000))
 
 	// cycle 2: unchanged setpoint, the meter shows the battery takes nothing, nothing reserved
-	assert.NoError(t, c.Update(nil))
-	site.updateBatteryMode(true, false, api.Rate{})
-	assert.Equal(t, 8000.0, c.ValidatePower(0, 11000))
-
-	// refresh of the unchanged setpoint reserves nothing either
-	w := site.batteryPowerWritten["bat"]
-	w.at = w.at.Add(-batteryPowerRefresh)
-	site.batteryPowerWritten["bat"] = w
 	assert.NoError(t, c.Update(nil))
 	site.updateBatteryMode(true, false, api.Rate{})
 	assert.Equal(t, 8000.0, c.ValidatePower(0, 11000))

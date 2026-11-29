@@ -405,6 +405,16 @@ params:
       en: Highest power the battery system can charge with. The optimizer plans with charging up to this power. Some devices also use it as grid charging power.
       de: Höchste Leistung, mit der das Batteriesystem laden kann. Der Optimizer plant mit Laden bis zu dieser Leistung. Manche Geräte nutzen diesen Wert auch als Leistung für Netzladen.
     advanced: true
+  - name: circuit
+    type: string
+    usages: ["battery"]
+    description:
+      de: Stromkreis
+      en: Circuit
+    help:
+      de: Stromkreis des Speichers für das Lastmanagement. Ohne Angabe der oberste Stromkreis. Der Stromkreis braucht einen Zähler.
+      en: Circuit of the battery for load management. Defaults to the root circuit. The circuit requires a meter.
+    advanced: true
   - name: maxchargerate
     unit: "%"
     type: int
@@ -853,6 +863,17 @@ presets:
     - name: maxsoc
     - name: maxchargepower
     - name: maxdischargepower
+    - name: circuit
+    - name: phases
+      usages: ["battery"]
+      description:
+        de: Phasen des Speichers
+        en: Battery phases
+      help:
+        de: Phasen, über die der Speicher lädt und entlädt. Das Lastmanagement rechnet damit die Leistung in Phasenstrom um.
+        en: Phases the battery charges and discharges on. Load management converts its power to phase current with it.
+      choice: ["1", "3"]
+      advanced: true
 
   battery-capacity:
     - name: capacity

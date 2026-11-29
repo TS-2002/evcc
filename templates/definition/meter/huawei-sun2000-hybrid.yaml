@@ -688,7 +688,8 @@ render: |
   {{- if and .maxchargepower .maxdischargepower }}
   # power setpoint: positive discharges, negative charges, 0 holds the battery idle
   # (forced charge with 0 W). The forced period (47083) expires after 2 minutes,
-  # the inverter then returns to self-consumption; evcc refreshes on change and every minute.
+  # the inverter then returns to self-consumption; evcc writes on change, the meter
+  # refreshes every minute until a battery mode is set (batterypowerrefresh).
   # batterymode normal hands control back, stops the forced mode and restores the power
   # caps 47075/47077; evcc sets normal before the first setpoint, so the caps are not written here.
   batterypower:
@@ -791,6 +792,7 @@ render: |
           mode := 1 // charge, also holds the battery idle at 0 W
           if batteryPower > 0 { mode = 2 } // discharge
           mode
+  batterypowerrefresh: 1m # inside the forced period of 2 minutes
   {{- end }}
   {{- include "battery-params" . }}
   {{- end }}

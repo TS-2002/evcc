@@ -69,6 +69,7 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 	// grid charging no longer requested, forget the last load management stop
 	if !site.fromTo(batteryMode, api.BatteryCharge) {
 		site.batteryChargeStopPower = 0
+		site.batteryModeOnlyStopped = false
 	}
 
 	// an external power setpoint runs in charge mode, discharging when positive
@@ -92,13 +93,41 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 	// slot's import budget, down to 0 W and to discharging when the circuit or the budget is exceeded. An
 	// external power setpoint is followed as far as that limit allows. Without a valid measurement they are
 	// released to normal, the device controls itself again. Batteries without a setpoint keep the start/stop
-	// gate, released to normal instead of holddischarge.
+	// gate, released to normal instead of holddischarge. Mixed with power controlled batteries they pass the gate
+	// first and the power controlled ones take the rest; an external setpoint holds them, they cannot follow it.
 	site.batteryPowerTarget = nil
+	site.batteryModeOnlyMode = api.BatteryUnknown
 	prev := site.batteryPowerPrev
 	site.batteryPowerPrev = nil
 	if site.fromTo(batteryMode, api.BatteryCharge) {
-		if names, charge, discharge := site.powerBatteries(); len(names) > 0 {
-			if lo, hi, ok := site.batteryChargeBounds(charge, discharge); ok && site.metersValid {
+		power, modeOnly := site.controllableBatteries()
+
+		switch {
+		case len(power) == 0:
+			if site.batteryChargeExceedsCircuit(modeOnly, site.batteryMode == api.BatteryCharge, 0) {
+				batteryMode = api.BatteryNormal
+			}
+
+		case len(modeOnly) > 0 && ext != nil:
+			site.batteryModeOnlyMode = api.BatteryHoldDischarge
+
+		case len(modeOnly) > 0:
+			// the power controlled batteries give up their charging for them, they take the rest afterwards
+			charging := site.batteryMode == api.BatteryCharge && !site.batteryModeOnlyStopped
+			yield := site.batteryChargeMeasured(site.batteriesPower(power))
+			site.batteryModeOnlyStopped = site.batteryChargeExceedsCircuit(modeOnly, charging, yield)
+
+			// per device, a stop or a hold of them alone leaves the site mode in charge
+			site.batteryModeOnlyMode = api.BatteryCharge
+			if site.batteryModeOnlyStopped {
+				site.batteryModeOnlyMode = api.BatteryNormal
+			}
+		}
+
+		if len(power) > 0 {
+			charge, discharge := sumLimits(power)
+
+			if lo, hi, ok := site.batteryChargeBounds(charge, discharge, site.batteriesPower(power)); ok && site.metersValid {
 				site.batteryPowerPrev = new(hi)
 
 				// grid and battery are not read at the same instant. Rise only when two cycles agree, fall at
@@ -119,8 +148,6 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 				site.log.DEBUG.Println("battery mode: no valid measurement for grid charging, releasing to normal")
 				batteryMode = api.BatteryNormal
 			}
-		} else if site.batteryChargeExceedsCircuit() {
-			batteryMode = api.BatteryNormal
 		}
 	}
 
@@ -140,7 +167,7 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 // batteryChargeMeasured returns the charge power of a battery that the circuit measures already: a metered circuit
 // measures the present charging, a meterless one sums loadpoints only
 func (site *Site) batteryChargeMeasured(power float64) float64 {
-	if site.circuit == nil || !site.circuit.HasMeter() {
+	if c := site.batteryCircuit(); c == nil || !c.HasMeter() {
 		return 0
 	}
 	return max(0, -power)
@@ -151,13 +178,13 @@ func (site *Site) batteryChargeMeasured(power float64) float64 {
 // measured to take, not what was requested: a battery held at its soc bound reserves nothing, and a battery that
 // does not follow its setpoint reserves only in the cycle the setpoint rises.
 func (site *Site) reserveBatteryCharge(share, step float64, m types.Measurement) {
-	if site.circuit == nil {
+	c := site.batteryCircuit()
+	if c == nil {
 		return
 	}
 
-	// shortcut: three-phase battery, as in the start gate of #34401
 	if increase := min(share-site.batteryChargeMeasured(m.Power), step); increase > 0 {
-		site.circuit.Reserve(increase, grid.PowerToCurrent(increase, 3))
+		c.Reserve(increase, grid.PowerToCurrent(increase, site.batteryPhaseCount()))
 	}
 }
 
@@ -270,32 +297,35 @@ func (site *Site) batterySuggestionMode() (api.BatteryMode, bool) {
 	return api.BatteryUnknown, false
 }
 
-// batteryChargeExceedsCircuit reports whether grid charging exceeds the root circuit's limits: starting needs
-// headroom for the batteries' charge limits (or the charge power at the last stop), charging stops when over limit
-func (site *Site) batteryChargeExceedsCircuit() bool {
-	if site.circuit == nil {
+// batteryChargeExceedsCircuit reports whether grid charging of the batteries without power setpoint exceeds the
+// limits of the battery circuit and its parents: starting needs headroom for their charge limits (or the charge power
+// at the last stop), charging stops when over limit. Charging tells whether they are charging already, yield is the
+// measured charging (W) that power controlled batteries give up for them.
+func (site *Site) batteryChargeExceedsCircuit(bb []batteryLimits, charging bool, yield float64) bool {
+	c := site.batteryCircuit()
+	if c == nil {
 		return false
 	}
+
+	phases := site.batteryPhaseCount()
+	yieldCurrent := grid.PowerToCurrent(yield, phases)
 
 	// a meterless circuit sums loadpoints only, stopping the battery would not reduce its load
-	if site.circuit.HasMeter() {
-		maxPower, power := site.circuit.GetMaxPower(), site.circuit.GetChargePower()
-		maxCurrent, current := site.circuit.GetMaxCurrent(), site.circuit.GetMaxPhaseCurrent()
-		if maxPower > 0 && power > maxPower || maxCurrent > 0 && current > maxCurrent {
-			// restarting needs headroom for at least this power (charging is negative), keep the last one when idle
-			if charge := -site.state().battery.Power; site.batteryMode == api.BatteryCharge && charge > 0 {
-				site.batteryChargeStopPower = charge
-			}
-			site.log.DEBUG.Printf("battery mode: circuit over limit (%.0fW/%.0fW, %.3gA/%.3gA), no charging, stopped at %.0fW", power, maxPower, current, maxCurrent, site.batteryChargeStopPower)
-			return true
+	if over, ok := circuitOverLimit(c, yield, yieldCurrent); ok {
+		// restarting needs headroom for at least this power (charging is negative), keep the last one when idle
+		if charge := -site.batteriesPower(bb); charging && charge > 0 {
+			site.batteryChargeStopPower = charge
 		}
+		site.log.DEBUG.Printf("battery mode: circuit %s over limit (%.0fW/%.0fW, %.3gA/%.3gA), no charging, stopped at %.0fW",
+			over.GetTitle(), over.GetChargePower(), over.GetMaxPower(), over.GetMaxPhaseCurrent(), over.GetMaxCurrent(), site.batteryChargeStopPower)
+		return true
 	}
 
-	if site.batteryMode == api.BatteryCharge {
+	if charging {
 		return false
 	}
 
-	power := site.batteryMaxChargePower()
+	power := batteryMaxChargePower(bb)
 	if power == 0 {
 		power = site.batteryChargeStopPower
 	}
@@ -303,45 +333,32 @@ func (site *Site) batteryChargeExceedsCircuit() bool {
 		return false
 	}
 
-	if available := site.circuit.ValidatePower(0, power); available < power {
-		site.log.DEBUG.Printf("battery mode: circuit headroom %.0fW < %.0fW, don't start charging", available, power)
+	if need := max(0, power-yield); c.ValidatePower(0, need) < need {
+		site.log.DEBUG.Printf("battery mode: circuit headroom < %.0fW, don't start charging", need)
 		return true
 	}
 
-	// shortcut: assumes three-phase battery charging like the optimizer's import limit, upgrade when battery phases are known
-	current := grid.PowerToCurrent(power, 3)
-	if available := site.circuit.ValidateCurrent(0, current); available < current {
-		site.log.DEBUG.Printf("battery mode: circuit headroom %.3gA < %.3gA, don't start charging", available, current)
+	current := grid.PowerToCurrent(power, phases)
+	if need := max(0, current-yieldCurrent); c.ValidateCurrent(0, need) < need {
+		site.log.DEBUG.Printf("battery mode: circuit headroom < %.3gA, don't start charging", need)
 		return true
 	}
 
 	// the start is granted: loadpoints regulated later in this cycle must not be offered the same headroom
-	site.circuit.Reserve(power, current)
+	c.Reserve(power, current)
 
 	return false
 }
 
-// batteryMaxChargePower returns the summed charge power limit of the controllable batteries, 0 if any is unknown
-func (site *Site) batteryMaxChargePower() float64 {
+// batteryMaxChargePower returns the summed charge power limit of the batteries, 0 if any is unknown
+func batteryMaxChargePower(bb []batteryLimits) float64 {
 	var res float64
-	for _, dev := range site.batteryMeters {
-		meter := dev.Instance()
-		if !api.HasCap[api.BatteryController](meter) {
-			continue
-		}
-
-		bpl, ok := api.Cap[api.BatteryPowerLimiter](meter)
-		if !ok {
+	for _, b := range bb {
+		if b.charge <= 0 {
 			return 0
 		}
-
-		charge, _, err := bpl.GetPowerLimits()
-		if err != nil {
-			return 0
-		}
-		res += charge
+		res += b.charge
 	}
-
 	return res
 }
 
@@ -400,7 +417,8 @@ func supportedBatteryMode(supported []api.BatteryMode, mode api.BatteryMode) api
 // A battery that reached the soc bound of the requested mode is held instead:
 // the max soc when charging, the min soc reserve when discharging to grid. This
 // is decided per device, so one battery reaching its bound does not force the
-// others into holddischarge.
+// others into holddischarge. The power target is split over the power controlled
+// batteries not held, so the others take over the share of a held one.
 func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 	fromToCharge := site.fromTo(mode, api.BatteryCharge)
 	fromToDischarge := site.fromTo(mode, api.BatteryDischarge)
@@ -410,11 +428,75 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 	}
 
 	devices := site.state().battery.Devices
+	measurement := func(i int) types.Measurement {
+		if i < len(devices) {
+			return devices[i]
+		}
+		return types.Measurement{}
+	}
+
+	// the target's direction decides the soc bound of each power controlled battery. Setpoints around 0 W count as
+	// charging, noise must not flip the bound every cycle.
+	target := site.batteryPowerTarget
+	powerControl := target != nil && fromToCharge
+	targetDischarge := powerControl && *target < -batteryPowerDeadband
+
+	limits := make(map[string]batteryLimits)
+	if powerControl {
+		for _, b := range site.powerBatteries() {
+			limits[b.name] = b
+		}
+	}
+
+	// per-device mode so one battery reaching its soc bound does not affect the others
+	modes := make([]api.BatteryMode, len(site.batteryMeters))
+	var active []batteryLimits
+
+	for i, dev := range site.batteryMeters {
+		if !api.HasCap[api.BatteryController](dev.Instance()) {
+			continue
+		}
+
+		b, isPower := limits[dev.Config().Name]
+
+		deviceMode := mode
+
+		// batteries without power setpoint mixed with power controlled ones, see updateBatteryMode
+		if !isPower && fromToCharge && site.batteryModeOnlyMode != api.BatteryUnknown {
+			deviceMode = site.batteryModeOnlyMode
+		}
+
+		// hold at the soc bound of the requested mode (max soc for charge, min soc reserve for grid discharge)
+		if (fromToCharge || fromToDischarge) && deviceMode != api.BatteryHoldDischarge && deviceMode != api.BatteryNormal {
+			discharge := fromToDischarge
+			if isPower {
+				discharge = targetDischarge
+			}
+
+			hold, err := site.batterySocLimitReached(dev, measurement(i), discharge)
+			if err != nil && !errors.Is(err, api.ErrNotAvailable) {
+				return err
+			}
+			if hold {
+				deviceMode = api.BatteryHoldDischarge
+			}
+		}
+
+		modes[i] = deviceMode
+		if isPower && deviceMode != api.BatteryHoldDischarge {
+			active = append(active, b)
+		}
+	}
 
 	var shares map[string]float64
-	if target := site.batteryPowerTarget; target != nil {
-		names, _, _ := site.powerBatteries()
-		shares = batteryPowerShares(names, *target)
+	if powerControl {
+		total := *target
+		if charge, discharge := sumLimits(active); total > 0 && charge > 0 {
+			total = min(total, charge)
+		} else if total < 0 && discharge > 0 {
+			total = max(total, -discharge)
+		}
+		shares = batteryPowerShares(active, total)
 	}
 
 	for i, dev := range site.batteryMeters {
@@ -425,38 +507,13 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 			continue
 		}
 
-		// per-device mode so one battery reaching its soc bound does not affect the others
-		deviceMode := mode
+		name := dev.Config().Name
+		deviceMode := modes[i]
 
-		// hold at the soc bound of the requested mode (max soc for charge, min soc reserve for grid discharge)
-		if (fromToCharge || fromToDischarge) && deviceMode != api.BatteryHoldDischarge {
-			var m types.Measurement
-			if i < len(devices) {
-				m = devices[i]
-			}
-
-			// a power setpoint holds at the bound of its direction: the min soc reserve when it discharges.
-			// Setpoints around 0 W count as charging, noise must not flip the bound every cycle.
-			discharge := fromToDischarge
-			if share, ok := shares[dev.Config().Name]; ok && fromToCharge {
-				discharge = share < -batteryPowerDeadband
-			}
-
-			hold, err := site.batterySocLimitReached(dev, m, discharge)
-			if err != nil && !errors.Is(err, api.ErrNotAvailable) {
-				return err
-			}
-			if hold {
-				deviceMode = api.BatteryHoldDischarge
-			}
-		}
-
-		// grid charging with a power setpoint, also while the mode is unchanged: written on change and
-		// refreshed before the device fallback expires
-		if share, ok := shares[dev.Config().Name]; ok && fromToCharge && deviceMode != api.BatteryHoldDischarge {
+		// grid charging with a power setpoint, also while the mode is unchanged: written on change, the meter
+		// refreshes it before the device falls back
+		if share, ok := shares[name]; ok {
 			if bpc, ok := api.Cap[api.BatteryPowerController](meter); ok {
-				name := dev.Config().Name
-
 				// entering power control: normal ends a running mode watchdog and restores the device's power caps
 				if site.batteryModeApplied[name] != api.BatteryCharge {
 					if err := batCtrl.SetBatteryMode(api.BatteryNormal); err != nil && !errors.Is(err, api.ErrNotAvailable) {
@@ -481,18 +538,13 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 				// like a loadpoint, the battery counts with what is measured; only the cycle that raises the
 				// charge setpoint reserves the step the meter cannot show yet
 				if written && (!hasPrevious || share > -previous.power) {
-					var m types.Measurement
-					if i < len(devices) {
-						m = devices[i]
-					}
-
 					// a raise reserves its step only, entering power control the whole charge not measured yet
 					step := share
 					if hasPrevious {
 						step = share + previous.power
 					}
 
-					site.reserveBatteryCharge(share, step, m)
+					site.reserveBatteryCharge(share, step, measurement(i))
 				}
 
 				if written {
@@ -513,7 +565,6 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 		}
 
 		// don't re-apply the mode the battery is already in
-		name := dev.Config().Name
 		if applyMode == site.batteryModeApplied[name] {
 			continue
 		}

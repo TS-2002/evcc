@@ -2,7 +2,9 @@ package meter
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/plugin"
@@ -120,4 +122,102 @@ func TestBatteryPower(t *testing.T) {
 		_, ok := api.Cap[api.BatteryPowerController](m)
 		require.False(t, ok)
 	})
+
+	t.Run("refresh requires batterypower", func(t *testing.T) {
+		cfg := base()
+		cfg["batterypowerrefresh"] = "1m"
+
+		_, err := NewConfigurableFromConfig(ctx, cfg)
+		require.ErrorContains(t, err, "requires batterypower")
+	})
+
+	t.Run("refresh ends with a mode", func(t *testing.T) {
+		js := func(script string) map[string]any {
+			return map[string]any{"source": "js", "vm": "refresh", "script": script}
+		}
+
+		cfg := base()
+		cfg["batterymode"] = js(`batteryMode`)
+		cfg["batterypower"] = js(`n = (typeof n === "undefined" ? 0 : n) + 1`)
+		cfg["batterypowerrefresh"] = "10ms"
+
+		m, err := NewConfigurableFromConfig(ctx, cfg)
+		require.NoError(t, err)
+
+		var cc plugin.Config
+		require.NoError(t, util.DecodeOther(js("typeof n === 'undefined' ? 0 : n"), &cc))
+		countG, err := cc.IntGetter(ctx)
+		require.NoError(t, err)
+
+		count := func() int64 {
+			n, err := countG()
+			require.NoError(t, err)
+			return n
+		}
+
+		bpc, ok := api.Cap[api.BatteryPowerController](m)
+		require.True(t, ok)
+		require.NoError(t, bpc.SetBatteryPower(-1000))
+		require.Eventually(t, func() bool { return count() >= 3 }, time.Second, time.Millisecond)
+
+		bc, ok := api.Cap[api.BatteryController](m)
+		require.True(t, ok)
+		require.NoError(t, bc.SetBatteryMode(api.BatteryNormal))
+		n := count()
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, n, count())
+	})
+
+	t.Run("circuit and phases", func(t *testing.T) {
+		cfg := base()
+		cfg["circuit"] = "sub"
+		cfg["phases"] = 1
+
+		_, err := NewConfigurableFromConfig(ctx, cfg)
+		require.NoError(t, err)
+
+		delete(cfg, "soc")
+		_, err = NewConfigurableFromConfig(ctx, cfg)
+		require.ErrorContains(t, err, "require soc")
+	})
+}
+
+// TestBatteryPowerRefresh guards that the meter rewrites the setpoint until a battery mode is set (S3): the core
+// writes on change only, the template declares how often the device needs it
+func TestBatteryPowerRefresh(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		writes []float64
+	)
+
+	r := newBatteryPowerRefresher(context.Background(), func(p float64) error {
+		mu.Lock()
+		defer mu.Unlock()
+		writes = append(writes, p)
+		return nil
+	}, 10*time.Millisecond)
+
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(writes)
+	}
+
+	require.NoError(t, r.SetBatteryPower(-2000))
+	require.Eventually(t, func() bool { return count() >= 3 }, time.Second, time.Millisecond)
+
+	// a new setpoint replaces the refreshed one
+	require.NoError(t, r.SetBatteryPower(1000))
+	n := count()
+	require.Eventually(t, func() bool { return count() >= n+2 }, time.Second, time.Millisecond)
+
+	mu.Lock()
+	require.Equal(t, 1000.0, writes[len(writes)-1])
+	mu.Unlock()
+
+	// a mode ends the refresh
+	r.Stop()
+	n = count()
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, n, count())
 }

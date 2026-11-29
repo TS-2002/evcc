@@ -62,23 +62,39 @@ func (site *Site) fromTo(requested, m api.BatteryMode) bool {
 	return requested == m || requested == api.BatteryUnknown && site.batteryMode == m
 }
 
-// recordBatteryDischarge records the measured discharge of the power controlled batteries in their circuit: it
-// relieves the import limit for loadpoints, never the fuse (T4). An unreadable battery counts with its discharge
-// limit, a failed read reports 0 W.
+// recordBatteryDischarge records the measured discharge of the controllable batteries in their circuit, in any mode:
+// it relieves the import limit for loadpoints, never the fuse, any battery can stop the next moment (T4). An
+// unreadable battery counts with its discharge limit, without known limit with the discharge measured last.
 func (site *Site) recordBatteryDischarge() {
 	c := site.batteryCircuit()
 	if c == nil {
 		return
 	}
 
-	power := site.powerBatteries()
-	if len(power) == 0 {
+	power, modeOnly := site.controllableBatteries()
+	bb := append(power, modeOnly...)
+	if len(bb) == 0 {
 		return
 	}
 
-	discharge := max(0, site.batteriesPower(power))
+	var discharge float64
 	if state := site.state(); state.batteryFailed {
-		_, discharge = sumLimits(power)
+		// a failed read reports 0 W
+		var unknown bool
+		for _, b := range bb {
+			discharge += b.discharge
+			unknown = unknown || b.discharge <= 0
+		}
+
+		if unknown {
+			if site.batteryDischargeLast == 0 {
+				site.log.WARN.Println("battery: discharge unknown, no discharge limit and no measurement, counted as 0 W against the fuse")
+			}
+			discharge = max(discharge, site.batteryDischargeLast)
+		}
+	} else {
+		discharge = max(0, site.batteriesPower(bb))
+		site.batteryDischargeLast = discharge
 	}
 
 	if discharge > 0 {

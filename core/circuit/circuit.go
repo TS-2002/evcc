@@ -43,7 +43,7 @@ type Circuit struct {
 	reservedCurrent float64 // granted in this cycle, not measured yet
 	reservedPower   float64
 
-	dischargePower   float64 // measured discharge of power controlled batteries in this cycle, relieves no fuse
+	dischargePower   float64 // measured discharge of the controllable batteries in this cycle, relieves no fuse
 	dischargeCurrent float64
 
 	hems         api.HEMS               // only set on the root circuit, supplies the HEMS consumption cap
@@ -460,7 +460,7 @@ func (c *Circuit) reserved() (power, current float64) {
 	return c.reservedPower, c.reservedCurrent
 }
 
-// SetBatteryDischarge records the measured discharge of the power controlled batteries in this circuit
+// SetBatteryDischarge records the measured discharge of the controllable batteries in this circuit
 func (c *Circuit) SetBatteryDischarge(power, current float64) {
 	c.mu.Lock()
 	c.dischargePower += max(0, power)

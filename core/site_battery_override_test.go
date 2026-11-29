@@ -5,7 +5,9 @@ import (
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/circuit"
+	"github.com/evcc-io/evcc/core/keys"
 	"github.com/evcc-io/evcc/core/types"
+	"github.com/evcc-io/evcc/db/settings"
 	"github.com/evcc-io/evcc/util"
 	"github.com/evcc-io/evcc/util/config"
 	"github.com/stretchr/testify/assert"
@@ -389,6 +391,98 @@ func TestWithoutGridImportLimitUpstream(t *testing.T) {
 
 	site.updateBatteryMode(false, false, api.Rate{}, 0)
 	assert.False(t, site.batteryPeakCover)
+
+	ctrl.Finish()
+}
+
+// TestPeakCoverAfterRestart guards P1: after a restart the site mode is unknown, the peak cover starts nonetheless
+func TestPeakCoverAfterRestart(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	bat, batCon, batPow := powerBattery(ctrl)
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		metersValid:   true,
+		siteState:     siteState{gridPower: 7000},
+	}
+	withGridImportLimit(t, site, meteredCircuit(t, ctrl, 7000), 5000)
+
+	batCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	batPow.EXPECT().SetBatteryPower(2000.0)
+
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
+	assert.True(t, site.batteryPeakCover)
+
+	ctrl.Finish()
+}
+
+// TestBatteryDischargeModeBattery guards P2: a battery with modes discharging in its circuit relieves no fuse either,
+// unreadable it counts with the discharge measured last
+func TestBatteryDischargeModeBattery(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	bat, _ := modeBattery(ctrl, 0) // no known limits
+
+	c := meteredCircuit(t, ctrl, 6000) // 10 kW fuse
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
+		batteryMode:   api.BatteryNormal,
+		circuit:       c,
+		metersValid:   true,
+		siteState:     siteState{gridPower: 6000, battery: types.BatteryState{Power: 3000}},
+	}
+
+	// 10 - (6 + 3) = 1 kW, not 4 kW
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
+	assert.Equal(t, 1000.0, c.ValidatePower(0, 9000))
+
+	// unreadable: the discharge measured last counts
+	require.NoError(t, c.Update(nil))
+	site.battery.Power, site.batteryFailed = 0, true
+	site.updateBatteryMode(false, false, api.Rate{}, 0)
+	assert.Equal(t, 1000.0, c.ValidatePower(0, 9000))
+}
+
+// TestDischargeLockOptimizer guards that the optimizer's holddischarge wins over the house load cover
+func TestDischargeLockOptimizer(t *testing.T) {
+	enableAutomatic(t)
+	settings.SetString(keys.OptimizerAutomatic, OptimizerAutomaticBattery)
+
+	ctrl := gomock.NewController(t)
+
+	bat, batCon, _ := powerBattery(ctrl)
+	site, _ := lockSite(bat, 2500, 0)
+	site.setSuggestions(map[string]types.Suggestion{
+		batteryKey("bat"): {Action: api.BatteryHoldDischarge.String()},
+	})
+
+	batCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
+
+	site.updateBatteryMode(false, false, api.Rate{}, 2000)
+	assert.Equal(t, api.BatteryHoldDischarge, site.GetBatteryMode())
+	assert.False(t, site.batteryPowerOverride)
+
+	ctrl.Finish()
+}
+
+// TestDischargeLockExternalSetpoint guards that an external power setpoint wins over the house load cover
+func TestDischargeLockExternalSetpoint(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	bat, batCon, batPow := powerBattery(ctrl)
+	site, _ := lockSite(bat, 2500, 0)
+	require.NoError(t, site.SetBatteryPowerExternal(new(1000.0)))
+	t.Cleanup(func() { _ = site.SetBatteryPowerExternal(nil) })
+
+	batCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	batPow.EXPECT().SetBatteryPower(1000.0)
+
+	site.updateBatteryMode(false, false, api.Rate{}, 2000)
+	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
+	assert.False(t, site.batteryPowerOverride)
 
 	ctrl.Finish()
 }

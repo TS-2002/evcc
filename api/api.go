@@ -331,8 +331,8 @@ type Circuit interface {
 	// ImportLimit returns the load management limit: max power, lowered by HEMS, the grid import limit and its slot
 	// budget, 0 = none. All Validate* use it.
 	ImportLimit() float64
-	// SetBatteryDischarge records the measured discharge (W, A, positive) of the batteries in this circuit with a
-	// power setpoint. It relieves the import limit, never the fuse: a battery can stop any moment, loadpoints are
+	// SetBatteryDischarge records the measured discharge (W, A, positive) of the controllable batteries in this
+	// circuit, in any mode. It relieves the import limit, never the fuse: a battery can stop any moment, loadpoints are
 	// never offered headroom over max power or max current that only its discharge makes. Parents record it as
 	// well, Update clears it.
 	SetBatteryDischarge(power, current float64)

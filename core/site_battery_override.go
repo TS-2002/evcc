@@ -58,7 +58,8 @@ func (site *Site) updateBatteryPowerOverride(batteryMode api.BatteryMode, ext, p
 		return hold
 	}
 
-	normal := batteryMode == api.BatteryNormal || batteryMode == api.BatteryUnknown && site.batteryMode == api.BatteryNormal
+	// after a restart the site mode is unknown until something else is required, that is normal operation as well
+	normal := batteryMode == api.BatteryNormal || batteryMode == api.BatteryUnknown && !batteryModeModified(site.batteryMode)
 	if !normal || ext != nil || !site.peakCoverEntered() {
 		site.batteryPeakCover = false
 		return batteryMode

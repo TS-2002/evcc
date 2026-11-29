@@ -139,6 +139,7 @@ type Site struct {
 	batteryModeReleased      bool                            // Nothing beyond normal is required this cycle
 	batteryLockCycles        int                             // Cycles the discharge lock still holds after its trigger ended
 	batteryLockPrev          *float64                        // House load to cover computed in the previous cycle
+	batteryDischargeLast     float64                         // Discharge of the controllable batteries measured last, W
 	batteryPhases            map[string]int                  // Phases per controllable battery
 
 	optimizer optimizerState // optimizer runs, cached results and suggestions

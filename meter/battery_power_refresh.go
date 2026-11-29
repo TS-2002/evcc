@@ -100,8 +100,8 @@ func newBatteryPowerRefresher(ctx context.Context, set func(float64) error, expi
 	}, api.ErrBatteryPowerExpired, set, expire, refresh, timeout)
 }
 
-// newBatteryModeLease keeps a forced battery mode (charge, discharge) only while the control cycle confirms it. A
-// device watchdog rewriting the mode would otherwise keep it forced while the cycle hangs.
+// newBatteryModeLease keeps a battery mode other than normal only while the control cycle confirms it. A device
+// watchdog rewriting a forced mode would otherwise keep it while the cycle hangs, a held mode would outlive it.
 func newBatteryModeLease(ctx context.Context, set func(api.BatteryMode) error, expire func() error, timeout time.Duration) *batteryLease[api.BatteryMode] {
 	return newBatteryLease(ctx, "battery mode", func(mode api.BatteryMode) string {
 		return "mode " + mode.String()
@@ -153,6 +153,39 @@ func (r *batteryLease[T]) Set(value T) error {
 	go r.run(ctx, value, r.clock.Ticker(r.checkInterval()))
 
 	return err
+}
+
+// Override writes a held value without confirming it: a write by someone else than the control cycle, the fast guard,
+// never extends the lease. Without a held value it writes nothing and returns the expiry error, the device controls
+// itself.
+func (r *batteryLease[T]) Override(value T) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.active {
+		return r.errExpired
+	}
+
+	if value == r.value {
+		return nil
+	}
+
+	if err := r.set(value); err != nil {
+		// unknown device state: hand control back like a failed refresh
+		r.log.ERROR.Printf("%s override: %v, handing control back", r.name, err)
+		r.handBack()
+		return err
+	}
+
+	r.value, r.written = value, r.clock.Now()
+
+	// the check loop rewrites the held value
+	r.stop()
+	ctx, cancel := context.WithCancel(r.ctx)
+	r.cancel = cancel
+	go r.run(ctx, value, r.clock.Ticker(r.checkInterval()))
+
+	return nil
 }
 
 // Confirm confirms the held value without writing it. After an expiry it returns the expiry error once, the core
@@ -262,7 +295,8 @@ func (r *batteryLease[T]) stop() {
 	}
 }
 
-// batteryModeForced reports whether a mode forces the battery to charge or discharge, which a lease must end
-func batteryModeForced(mode api.BatteryMode) bool {
-	return mode == api.BatteryCharge || mode == api.BatteryDischarge
+// batteryModeLeased reports whether a mode holds only while the control cycle confirms it: every mode but normal,
+// in which the device controls itself
+func batteryModeLeased(mode api.BatteryMode) bool {
+	return mode != api.BatteryNormal && mode != api.BatteryUnknown
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/circuit"
@@ -17,7 +18,7 @@ type guardCircuit interface {
 	api.Circuit
 	Guard() (circuit.GuardConfig, bool)
 	GuardMeter() api.Meter
-	GetMaxExportPower() float64
+	GuardLimits() (maxPower, maxCurrent, maxExport float64)
 }
 
 // circuitContains reports whether c is the circuit or one of its children, at any depth
@@ -39,16 +40,21 @@ func (site *Site) guardedBatteries(c api.Circuit) []guard.Battery {
 	var res []guard.Battery
 	for _, dev := range site.batteryMeters {
 		if meter := dev.Instance(); api.HasCap[api.BatteryController](meter) {
-			res = append(res, guard.Battery{Name: dev.Config().Name, Title: deviceTitleOrName(dev), Meter: meter})
+			name := dev.Config().Name
+			res = append(res, guard.Battery{Name: name, Title: deviceTitleOrName(dev), Meter: meter, Phases: site.batteryPhases[name]})
 		}
 	}
 	return res
 }
 
-// configureGuards creates the fast guard of every circuit with a meter that does not switch it off. A circuit whose
-// guard is off while evcc controls a battery or loadpoint in it is reported once.
+// configureGuards creates the fast guard over every circuit with a meter that does not switch it off. A circuit whose
+// guard is off while evcc controls a battery or loadpoint in it is reported once. With a guard every write to a
+// controllable battery goes through its writer, the cycle's and the guard's.
 func (site *Site) configureGuards() {
-	site.guards = make(map[string]*guard.Guard)
+	var (
+		circuits  []guard.Circuit
+		batteries = make(map[string]guard.Battery)
+	)
 
 	for _, dev := range config.Circuits().Devices() {
 		c, ok := dev.Instance().(guardCircuit)
@@ -56,24 +62,40 @@ func (site *Site) configureGuards() {
 			continue
 		}
 
-		batteries := site.guardedBatteries(c)
+		bb := site.guardedBatteries(c)
 
 		cfg, on := c.Guard()
 		if !on {
-			if msg := site.guardOffWarning(c, batteries); msg != "" {
+			if msg := site.guardOffWarning(c, bb); msg != "" {
 				site.log.WARN.Println(msg)
 			}
 			continue
 		}
 
-		if site.guardCoord == nil {
-			site.guardCoord = guard.NewCoordinator()
+		gc := guard.Circuit{Name: dev.Config().Name, Title: c.GetTitle(), Config: cfg, Meter: c.GuardMeter(), Limits: c.GuardLimits}
+		for _, b := range bb {
+			gc.Batteries = append(gc.Batteries, b.Name)
+			batteries[b.Name] = b
 		}
-
-		site.guards[dev.Config().Name] = guard.New(site.log, c.GetTitle(), cfg, c.GuardMeter(), func() (float64, float64, float64) {
-			return c.GetMaxPower(), c.GetMaxCurrent(), c.GetMaxExportPower()
-		}, batteries, site.batteryPhaseCount(), site.guardCoord)
+		circuits = append(circuits, gc)
 	}
+
+	if len(circuits) == 0 {
+		return
+	}
+
+	site.batteryWriters = make(map[string]*guard.Writer)
+	var bb []guard.Battery
+	for _, dev := range site.batteryMeters {
+		name := dev.Config().Name
+		if b, ok := batteries[name]; ok {
+			b.Writer = guard.NewWriter(b.Meter)
+			site.batteryWriters[name] = b.Writer
+			bb = append(bb, b)
+		}
+	}
+
+	site.guard = guard.New(site.log, circuits, bb)
 }
 
 // guardOffWarning describes a circuit whose guard is off while evcc controls devices in it: their max power against
@@ -114,11 +136,13 @@ func (site *Site) guardOffWarning(c api.Circuit, batteries []guard.Battery) stri
 	return fmt.Sprintf("guard disabled for circuit %s (limit %s) with controlled devices: %s", c.GetTitle(), limit, strings.Join(devices, ", "))
 }
 
-// runGuards runs the guards beside the control cycle until stopped
-func (site *Site) runGuards(stopC chan struct{}) {
-	if len(site.guards) == 0 {
+// runGuard runs the guard beside the control cycle until stopped
+func (site *Site) runGuard(stopC chan struct{}, interval time.Duration) {
+	if site.guard == nil {
 		return
 	}
+
+	site.guard.SetCycleInterval(interval)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -126,9 +150,40 @@ func (site *Site) runGuards(stopC chan struct{}) {
 		cancel()
 	}()
 
-	for _, g := range site.guards {
-		go g.Run(ctx)
+	go site.guard.Run(ctx)
+}
+
+// guardCycleDone tells the guard that a control cycle ran
+func (site *Site) guardCycleDone() {
+	if site.guard != nil {
+		site.guard.CycleDone()
 	}
+}
+
+// batteryModeSetter is the battery's mode write path: its guard writer, else the meter
+func (site *Site) batteryModeSetter(name string, bc api.BatteryController) interface {
+	SetBatteryMode(api.BatteryMode) error
+} {
+	if w, ok := site.batteryWriters[name]; ok {
+		return w
+	}
+	return bc
+}
+
+// batteryModeConfirmer is the battery's mode confirmation path: its guard writer, else the meter
+func (site *Site) batteryModeConfirmer(name string, conf api.BatteryModeConfirmer) api.BatteryModeConfirmer {
+	if w, ok := site.batteryWriters[name]; ok {
+		return w
+	}
+	return conf
+}
+
+// batteryPowerSetter is the battery's setpoint write path: its guard writer, else the meter
+func (site *Site) batteryPowerSetter(name string, bpc api.BatteryPowerController) api.BatteryPowerController {
+	if w, ok := site.batteryWriters[name]; ok {
+		return w
+	}
+	return bpc
 }
 
 // guardInterventions returns the running interventions of the guard per battery and the batteries whose
@@ -136,7 +191,7 @@ func (site *Site) runGuards(stopC chan struct{}) {
 // cycle neither reserves against nor confirms a stale setpoint. An ended one gets the site mode applied anew, the
 // guard changed the device behind an unchanged site mode.
 func (site *Site) guardInterventions() (map[string]*guard.Intervention, map[string]bool) {
-	if site.guardCoord == nil {
+	if len(site.batteryWriters) == 0 {
 		return nil, nil
 	}
 
@@ -147,10 +202,8 @@ func (site *Site) guardInterventions() (map[string]*guard.Intervention, map[stri
 	res := make(map[string]*guard.Intervention)
 	ended := make(map[string]bool)
 
-	for _, dev := range site.batteryMeters {
-		name := dev.Config().Name
-
-		iv, fresh := site.guardCoord.Take(name)
+	for name, w := range site.batteryWriters {
+		iv, fresh := w.Take()
 		if iv == nil {
 			if site.guardActive[name] {
 				delete(site.guardActive, name)
@@ -172,7 +225,7 @@ func (site *Site) guardInterventions() (map[string]*guard.Intervention, map[stri
 		}
 
 		if last, ok := site.batteryPowerWritten[name]; ok {
-			last.power = *iv.Power
+			last.power = iv.Bound(last.power)
 			site.batteryPowerWritten[name] = last
 		}
 	}
@@ -180,28 +233,13 @@ func (site *Site) guardInterventions() (map[string]*guard.Intervention, map[stri
 	return res, ended
 }
 
-// reportGuard tells the guard what the cycle wrote to each battery
-func (site *Site) reportGuard() {
-	if site.guardCoord == nil {
-		return
-	}
-
-	for _, dev := range site.batteryMeters {
-		name := dev.Config().Name
-
-		var written *float64
-		if last, ok := site.batteryPowerWritten[name]; ok {
-			written = new(last.power)
-		}
-
-		site.guardCoord.Report(name, written, site.batteryModeApplied[name])
-	}
-}
-
 // guardStatus returns the visible state of a circuit's guard, nil without guard
 func (site *Site) guardStatus(name string) *guard.Status {
-	if g, ok := site.guards[name]; ok {
-		return new(g.Status())
+	if site.guard == nil {
+		return nil
+	}
+	if st, ok := site.guard.Status(name); ok {
+		return &st
 	}
 	return nil
 }

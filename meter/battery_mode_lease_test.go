@@ -121,7 +121,7 @@ func TestBatteryModeLease(t *testing.T) {
 	})
 }
 
-// TestBatteryModeLeaseMeter guards the meter wiring: only forced modes are leased, unchanged ones are not written
+// TestBatteryModeLeaseMeter guards the meter wiring: every mode but normal is leased, unchanged ones are not written
 // again, and the meter offers the confirmation
 func TestBatteryModeLeaseMeter(t *testing.T) {
 	ctx := context.TODO()
@@ -160,6 +160,53 @@ func TestBatteryModeLeaseMeter(t *testing.T) {
 	log, err := logG()
 	require.NoError(t, err)
 
-	// charge (3) once, holddischarge (2) is not leased and written as before, normal (1)
-	require.Equal(t, "3;2;2;1;", log)
+	// charge (3) and holddischarge (2) once each, both leased, normal (1)
+	require.Equal(t, "3;2;1;", log)
+}
+
+// TestBatteryPowerOverride guards that a write of the fast guard never extends the setpoint: only the control cycle
+// confirms. Without a held setpoint the guard writes nothing, the device controls itself.
+func TestBatteryPowerOverride(t *testing.T) {
+	const (
+		refresh = 20 * time.Second
+		timeout = 30 * time.Second
+	)
+
+	t.Run("not confirmed by an override", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, refresh, timeout)
+
+		require.NoError(t, r.Set(-5000))
+		for range 4 {
+			step()
+			require.NoError(t, r.Override(-3000+float64(len(rec.writes))))
+		}
+		step()
+
+		_, normals := rec.counts()
+		require.Equal(t, 1, normals, "expired despite the overrides")
+		require.ErrorIs(t, r.Set(-3000), api.ErrBatteryPowerExpired)
+	})
+
+	t.Run("without setpoint nothing is written", func(t *testing.T) {
+		r, rec, _, _ := newTestRefresher(t, refresh, timeout)
+
+		require.ErrorIs(t, r.Override(-3000), api.ErrBatteryPowerExpired)
+		writes, _ := rec.counts()
+		require.Zero(t, writes)
+	})
+
+	t.Run("the cycle confirms the overridden value", func(t *testing.T) {
+		r, rec, _, step := newTestRefresher(t, refresh, timeout)
+
+		require.NoError(t, r.Set(-5000))
+		require.NoError(t, r.Override(-3000))
+		for range 8 {
+			step()
+			require.NoError(t, r.Set(-3000))
+		}
+
+		_, normals := rec.counts()
+		require.Zero(t, normals)
+		require.Equal(t, -3000.0, rec.writes[1])
+	})
 }

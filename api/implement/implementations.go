@@ -86,6 +86,21 @@ func (i *iBatteryPowerController) SetBatteryPower(p0 float64) error {
 	return i.batteryPowerController0(p0)
 }
 
+func BatteryPowerOverrider(batteryPowerOverrider0 func(float64) error) api.BatteryPowerOverrider {
+	if batteryPowerOverrider0 == nil {
+		return nil
+	}
+	return &iBatteryPowerOverrider{batteryPowerOverrider0}
+}
+
+type iBatteryPowerOverrider struct {
+	batteryPowerOverrider0 func(float64) error
+}
+
+func (i *iBatteryPowerOverrider) OverrideBatteryPower(p0 float64) error {
+	return i.batteryPowerOverrider0(p0)
+}
+
 func BatteryPowerLimiter(batteryPowerLimiter0 func() (float64, float64, error)) api.BatteryPowerLimiter {
 	if batteryPowerLimiter0 == nil {
 		return nil

@@ -133,8 +133,8 @@ type Site struct {
 	batteryModeOnlyStopped   bool                            // Batteries without power setpoint stopped grid charging, mixed with power controlled ones
 	batteryModeOnlyMode      api.BatteryMode                 // Mode of batteries without power setpoint mixed with power controlled ones, unknown = site mode
 	batteryCircuitRef        api.Circuit                     // Circuit the controllable batteries sit in, nil = root circuit
-	guards                   map[string]*guard.Guard         // fast guard per circuit name
-	guardCoord               *guard.Coordinator              // state shared between the guards and the cycle, nil without guard
+	guard                    *guard.Guard                    // fast guard over the circuits, nil without
+	batteryWriters           map[string]*guard.Writer        // write path per battery shared with the guard, nil without guard
 	guardActive              map[string]bool                 // batteries with a running guard intervention
 	batteryPowerOverride     bool                            // Power controlled batteries run in power control outside grid charging (peak cover, discharge lock)
 	batteryPeakCover         bool                            // Power controlled batteries cover the import over the grid import limit
@@ -1397,6 +1397,9 @@ func (site *Site) reservedPVPower(lp updater) float64 {
 func (site *Site) update(lp updater) {
 	site.log.DEBUG.Println("----")
 
+	// the guard's band acts within the margin when the cycle hangs
+	defer site.guardCycleDone()
+
 	// smart cost and battery mode handling
 	consumption, err := site.tariffRates(api.TariffUsagePlanner)
 	if err != nil {
@@ -1685,8 +1688,8 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 		go site.loopLoadpoints(loadpointChan)
 	}
 
-	// the guards run beside the cycle and never wait for it
-	site.runGuards(stopC)
+	// the guard runs beside the cycle and never waits for it
+	site.runGuard(stopC, interval)
 
 	site.update(<-loadpointChan) // start immediately
 

@@ -18,6 +18,7 @@ type GuardConfig struct {
 	DeviceTimeout time.Duration // per read or write of a device, no retries
 	Timeout       time.Duration // without a measurement for this long the guard is blind and releases the batteries
 	Hold          time.Duration // after an intervention the control cycle raises the device again only after this
+	Band          bool          // also act within the margin when the control cycle hangs or the overload lasts for hold
 }
 
 // DefaultGuardConfig returns the guard defaults
@@ -62,17 +63,18 @@ func guardConfig(other any, hasMeter bool) (*GuardConfig, error) {
 		return nil, nil
 	}
 
+	// a margin of 10 meant as percent would switch the guard off silently
 	switch {
-	case cfg.Margin < 0:
-		return nil, errors.New("margin must not be negative")
+	case cfg.Margin < 0 || cfg.Margin > 0.5:
+		return nil, errors.New("margin must be between 0 and 0.5 (a share, 0.1 = 10 %)")
 	case cfg.Interval <= 0:
 		return nil, errors.New("interval must be positive")
 	case cfg.DeviceTimeout <= 0 || cfg.DeviceTimeout >= cfg.Interval:
 		return nil, errors.New("devicetimeout must be positive and shorter than the interval")
-	case cfg.Timeout < cfg.Interval:
-		return nil, errors.New("timeout must not be shorter than the interval")
-	case cfg.Hold < 0:
-		return nil, errors.New("hold must not be negative")
+	case cfg.Timeout < 2*cfg.Interval:
+		return nil, errors.New("timeout must be at least two intervals")
+	case cfg.Hold < cfg.Interval:
+		return nil, errors.New("hold must be at least one interval")
 	}
 
 	return &cfg, nil
@@ -103,4 +105,21 @@ func (c *Circuit) GuardMeter() api.Meter {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.meter
+}
+
+// GuardLimits returns the limits the guard protects without calling a device: the configured ones, a dynamic limit as
+// the control cycle read it last
+func (c *Circuit) GuardLimits() (maxPower, maxCurrent, maxExport float64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	maxPower, maxCurrent = c.maxPower, c.maxCurrent
+	if c.getMaxPower != nil && c.lastMaxPower != nil {
+		maxPower = *c.lastMaxPower
+	}
+	if c.getMaxCurrent != nil && c.lastMaxCurrent != nil {
+		maxCurrent = *c.lastMaxCurrent
+	}
+
+	return maxPower, maxCurrent, c.maxExportPower
 }

@@ -33,7 +33,11 @@ func TestGuardConfig(t *testing.T) {
 		{"settings without meter", map[string]any{"margin": 0.05}, false, false, false},
 		{"negative margin", map[string]any{"margin": -0.1}, true, false, true},
 		{"device timeout not below interval", map[string]any{"devicetimeout": "5s"}, true, false, true},
-		{"timeout below interval", map[string]any{"timeout": "1s"}, true, false, true},
+		{"timeout below two intervals", map[string]any{"timeout": "9s"}, true, false, true},
+		{"hold below interval", map[string]any{"hold": "4s"}, true, false, true},
+		{"margin as percent", map[string]any{"margin": 10}, true, false, true},
+		{"margin over half", map[string]any{"margin": 0.6}, true, false, true},
+		{"band", map[string]any{"band": true}, true, true, false},
 		{"invalid", 42, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

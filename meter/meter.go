@@ -157,7 +157,8 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return modeS(int64(mode))
 			}
 
-			// a forced mode holds only while the control cycle confirms it, with the timeout of the power setpoint
+			// a mode other than normal holds only while the control cycle confirms it, with the timeout of the power
+			// setpoint
 			timeout := cc.BatteryPowerTimeout
 			if cc.BatteryPower == nil || timeout <= 0 {
 				timeout = batteryPowerTimeoutCycles * getControlInterval()
@@ -174,7 +175,7 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				if refresher != nil {
 					refresher.Stop()
 				}
-				if batteryModeForced(mode) {
+				if batteryModeLeased(mode) {
 					return modeLease.Set(mode)
 				}
 				modeLease.Stop()
@@ -210,11 +211,12 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return setMode(api.BatteryNormal)
 			}, cc.BatteryPowerRefresh, timeout)
 
-			// a setpoint ends a forced mode
+			// a setpoint ends a leased mode
 			implement.Has(m, implement.BatteryPowerController(func(power float64) error {
 				modeLease.Stop()
 				return refresher.Set(power)
 			}))
+			implement.Has(m, implement.BatteryPowerOverrider(refresher.Override))
 		} else if cc.BatteryPowerRefresh > 0 || cc.BatteryPowerTimeout > 0 || cc.BatteryPowerFallback > 0 {
 			return nil, errors.New("battery power refresh/timeout/fallback: requires batterypower")
 		}

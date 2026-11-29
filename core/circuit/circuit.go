@@ -53,7 +53,9 @@ type Circuit struct {
 	currentUpdated time.Time
 	powerUpdated   time.Time
 
-	guard *GuardConfig // fast guard, nil = off
+	guard          *GuardConfig // fast guard, nil = off
+	lastMaxPower   *float64     // dynamic limits as the cycle read them last, for the guard
+	lastMaxCurrent *float64
 }
 
 func init() {
@@ -403,6 +405,7 @@ func (c *Circuit) Update(loadpoints []api.CircuitLoad) (err error) {
 	c.mu.Lock()
 	c.reservedPower, c.reservedCurrent = 0, 0
 	c.dischargePower, c.dischargeCurrent = 0, 0
+	c.lastMaxPower, c.lastMaxCurrent = new(maxPower), new(maxCurrent)
 	c.mu.Unlock()
 
 	defer func() {

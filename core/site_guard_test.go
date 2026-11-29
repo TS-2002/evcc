@@ -31,8 +31,9 @@ func TestGuardBoundInCycle(t *testing.T) {
 		circuit:       c,
 		metersValid:   true,
 		siteState:     siteState{battery: types.BatteryState{Power: -3000}},
-		guardCoord:    guard.NewCoordinator(),
 	}
+	w := guard.NewWriter(bat)
+	site.batteryWriters = map[string]*guard.Writer{"bat": w}
 
 	// the cycle charges with the headroom
 	gomock.InOrder(
@@ -42,21 +43,21 @@ func TestGuardBoundInCycle(t *testing.T) {
 	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
 	// the guard lowered the charging: the cycle writes no more for the hold
-	site.guardCoord.Intervene("bat", guard.Intervention{Direction: guard.Import, Power: new(-2000.0), Until: time.Now().Add(time.Minute)})
+	w.SetIntervention(guard.Intervention{Direction: guard.Import, Power: new(-2000.0), Until: time.Now().Add(time.Minute)})
 	batPow.EXPECT().SetBatteryPower(-2000.0).Times(2)
 	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	assert.Equal(t, -2000.0, site.batteryPowerWritten["bat"].power)
 
 	// the guard released the battery: no power control, nothing written, the guard wrote normal already
-	site.guardCoord.Intervene("bat", guard.Intervention{Direction: guard.Release, Until: time.Now().Add(time.Minute)})
+	w.SetIntervention(guard.Intervention{Direction: guard.Release, Until: time.Now().Add(time.Minute)})
 	site.updateBatteryMode(true, false, api.Rate{}, 0)
 	_, held := site.batteryPowerWritten["bat"]
 	assert.False(t, held)
 	assert.Equal(t, api.BatteryNormal, site.batteryModeApplied["bat"])
 
 	// the hold ended: power control is entered anew
-	site.guardCoord.Intervene("bat", guard.Intervention{Direction: guard.Release, Until: time.Now().Add(-time.Second)})
+	w.SetIntervention(guard.Intervention{Direction: guard.Release, Until: time.Now().Add(-time.Second)})
 	gomock.InOrder(
 		batCon.EXPECT().SetBatteryMode(api.BatteryNormal),
 		batPow.EXPECT().SetBatteryPower(-5000.0),
@@ -77,21 +78,22 @@ func TestGuardModeReleasedInCycle(t *testing.T) {
 		log:           util.NewLogger("foo"),
 		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, bat)},
 		batteryMode:   api.BatteryNormal,
-		guardCoord:    guard.NewCoordinator(),
 	}
 	site.battery.Devices = []types.Measurement{batteryMeasurement(50, 0, 80)}
+	w := guard.NewWriter(bat)
+	site.batteryWriters = map[string]*guard.Writer{"bat": w}
 
 	batCon.EXPECT().SetBatteryMode(api.BatteryCharge)
 	site.updateBatteryMode(true, false, api.Rate{}, 0)
 
-	site.guardCoord.Intervene("bat", guard.Intervention{Direction: guard.Import, Until: time.Now().Add(time.Minute)})
+	w.SetIntervention(guard.Intervention{Direction: guard.Import, Until: time.Now().Add(time.Minute)})
 	for range 3 {
 		site.updateBatteryMode(true, false, api.Rate{}, 0)
 	}
 	assert.Equal(t, api.BatteryNormal, site.batteryModeApplied["bat"])
 
 	// the hold ended: the forced charge is applied anew, once
-	site.guardCoord.Intervene("bat", guard.Intervention{Direction: guard.Import, Until: time.Now().Add(-time.Second)})
+	w.SetIntervention(guard.Intervention{Direction: guard.Import, Until: time.Now().Add(-time.Second)})
 	batCon.EXPECT().SetBatteryMode(api.BatteryCharge)
 	for range 3 {
 		site.updateBatteryMode(true, false, api.Rate{}, 0)
@@ -140,4 +142,34 @@ func TestGuardedBatteries(t *testing.T) {
 	// batteries in the root circuit: the root guards them, a child does not
 	assert.Len(t, site.guardedBatteries(root), 1)
 	assert.Empty(t, site.guardedBatteries(child))
+}
+
+// TestGuardRaceBoundsCycleWrite guards M1: an intervention that lands after the cycle took over the interventions and
+// before it writes still bounds the write, inside the writer
+func TestGuardRaceBoundsCycleWrite(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	bat, _, batPow := powerBattery(ctrl)
+	w := guard.NewWriter(bat)
+
+	site := &Site{
+		log:            util.NewLogger("foo"),
+		batteryWriters: map[string]*guard.Writer{"bat": w},
+	}
+
+	batPow.EXPECT().SetBatteryPower(-5000.0)
+	_, err := site.writeBatteryPower("bat", site.batteryPowerSetter("bat", batPow), -5000, time.Now())
+	require.NoError(t, err)
+
+	// the guard intervenes between the takeover and the write
+	_, _ = site.guardInterventions()
+	w.SetIntervention(guard.Intervention{Direction: guard.Import, Power: new(-2000.0), Until: time.Now().Add(time.Minute)})
+
+	batPow.EXPECT().SetBatteryPower(-2000.0)
+	_, err = site.writeBatteryPower("bat", site.batteryPowerSetter("bat", batPow), -6000, time.Now())
+	require.NoError(t, err)
+
+	// the next cycle sees the bounded write
+	iv, _ := site.guardInterventions()
+	require.NotNil(t, iv["bat"])
 }

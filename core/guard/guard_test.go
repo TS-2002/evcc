@@ -787,6 +787,27 @@ func TestWriterBoundsAtWriteTime(t *testing.T) {
 	assert.Equal(t, []api.BatteryMode{api.BatteryNormal, api.BatteryDischarge}, fb.modes)
 }
 
+// TestWriterReleasedNoSetpoint guards G2: a battery the guard released gets no setpoint from the cycle during the
+// hold, also when the release lands between the cycle's takeover and its write
+func TestWriterReleasedNoSetpoint(t *testing.T) {
+	fb := &fakeBattery{}
+	w := NewWriter(fb)
+
+	require.NoError(t, w.SetBatteryPower(-5000))
+	_, _ = w.Take()
+
+	w.SetIntervention(Intervention{Direction: Release, Until: time.Now().Add(time.Hour)})
+	require.ErrorIs(t, w.SetBatteryPower(-40000), api.ErrBatteryPowerExpired)
+	assert.Equal(t, []float64{-5000}, fb.setpoints, "no setpoint reaches the meter")
+
+	_, fresh := w.Take()
+	assert.True(t, fresh, "reported to the cycle")
+
+	// normal stays allowed
+	require.NoError(t, w.SetBatteryMode(api.BatteryNormal))
+	assert.Equal(t, []api.BatteryMode{api.BatteryNormal}, fb.modes)
+}
+
 // TestInterventionHold guards S2.4: an intervention ends after the hold
 func TestInterventionHold(t *testing.T) {
 	bat, _ := powerBattery(t, "bat", -5000, -5000)

@@ -633,7 +633,8 @@ func (g *Guard) plan(c *circuitState, e excess, measured map[string]float64, nee
 	chargeOnly := false
 	if dir == Import {
 		uncovered = distribute(e.impPower, watts, false)
-		// a current overload of unknown direction only lowers charging
+		// a current overload of unknown direction only lowers charging. It marks the battery's whole demand, also a
+		// power excess in the same tick loses its discharge relief: the safe side.
 		chargeOnly = e.impCurrent > 0 && !e.signed
 		uncovered += distribute(e.impCurrent, amps, chargeOnly) * grid.Voltage
 	} else {

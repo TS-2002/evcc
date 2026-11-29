@@ -125,12 +125,20 @@ func (w *Writer) SetBatteryMode(mode api.BatteryMode) error {
 	return nil
 }
 
-// SetBatteryPower writes a setpoint for the control cycle, bounded by a running intervention
+// SetBatteryPower writes a setpoint for the control cycle, bounded by a running intervention. A battery the guard
+// released gets no setpoint during the hold.
 func (w *Writer) SetBatteryPower(power float64) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	if iv := w.active(); iv != nil {
+		// released by the guard: no setpoint without its measurement, the device stays normal. Reported like an
+		// expiry, the cycle enters power control anew after the hold.
+		if iv.Normal() {
+			w.written, w.mode, w.fresh = nil, api.BatteryNormal, true
+			return api.ErrBatteryPowerExpired
+		}
+
 		if bound := iv.Bound(power); bound != power {
 			power, w.fresh = bound, true
 		}

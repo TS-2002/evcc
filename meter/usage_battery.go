@@ -192,6 +192,10 @@ func (m *batterySocLimits) Decorator() func() (float64, float64, error) {
 // batteryModesSocLimit are the modes implementable via soc limit
 var batteryModesSocLimit = implement.BatteryModes(api.BatteryNormal, api.BatteryHoldDischarge, api.BatteryCharge)
 
+// batteryModesSetpointOnly are the modes of a battery with a setpoint but without a mode register, each a 0 W
+// setpoint: it has no normal of its own, forced charging or discharging needs the setpoint
+var batteryModesSetpointOnly = implement.BatteryModes(api.BatteryNormal, api.BatteryHoldDischarge, api.BatteryHoldCharge)
+
 // batteryModes converts the keys the battery mode setter switches on into modes.
 // Keys that are not a battery mode are ignored.
 func batteryModes(keys []int64) []api.BatteryMode {

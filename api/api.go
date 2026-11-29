@@ -97,7 +97,8 @@ type BatteryController interface {
 // hanging cycle never keeps the battery charging or discharging. The timeout never exceeds the device's own
 // fallback (batterypowerfallback), the time after which the device ends a setpoint by itself, which is only the net
 // below. Such a device is rewritten by its meter (batterypowerrefresh, shorter than the fallback) while the setpoint
-// holds. Any battery mode ends the setpoint, SetBatteryMode(BatteryNormal) hands control back to the device.
+// holds. Any battery mode ends the setpoint, SetBatteryMode(BatteryNormal) hands control back to the device: 0 W
+// first, then normal. Without a mode register the device has no normal of its own, every mode is a 0 W setpoint.
 type BatteryPowerController interface {
 	SetBatteryPower(power float64) error
 }

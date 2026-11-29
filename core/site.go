@@ -433,9 +433,10 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 		site.curtailers = append(site.curtailers, dev)
 	}
 
-	// revert battery mode on shutdown
+	// revert battery mode on shutdown, also a power setpoint held under a normal site mode: the meter hands it back
+	// with 0 W first
 	shutdown.Register(func() {
-		if mode := site.GetBatteryMode(); batteryModeModified(mode) {
+		if mode := site.GetBatteryMode(); batteryModeModified(mode) || len(site.batteryPowerWritten) > 0 {
 			if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
 				site.log.ERROR.Println("battery mode:", err)
 			}

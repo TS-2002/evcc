@@ -116,7 +116,6 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		var (
 			refresher *batteryPowerRefresher
 			modeLease *batteryLease[api.BatteryMode]
-			setMode   func(api.BatteryMode) error
 			writeMu   sync.Mutex
 		)
 
@@ -132,6 +131,27 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 			}
 		}
 
+		// the device's setpoint, written under the write lock only
+		var setPower func(float64) error
+		if cc.BatteryPower != nil {
+			if powerLimiter == nil {
+				return nil, errors.New("battery power: requires maxchargepower and maxdischargepower")
+			}
+
+			if setPower, err = cc.BatteryPower.FloatSetter(ctx, "batteryPower"); err != nil {
+				return nil, fmt.Errorf("battery power: %w", err)
+			}
+		} else if cc.BatteryPowerRefresh > 0 || cc.BatteryPowerTimeout > 0 || cc.BatteryPowerFallback > 0 {
+			return nil, errors.New("battery power refresh/timeout/fallback: requires batterypower")
+		}
+
+		// writeMode writes a mode, called under the write lock. Without a mode register a battery with a setpoint has
+		// no normal of its own: every mode it offers is a 0 W setpoint, a soc limit comes on top.
+		var (
+			writeMode func(api.BatteryMode) error
+			modes     func() []api.BatteryMode
+		)
+
 		switch {
 		case cc.BatteryMode != nil:
 			modeS, keys, err := cc.BatteryMode.IntSetterKeys(ctx, "batteryMode")
@@ -141,21 +161,19 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 
 			// the keys the setter switches on are the modes the battery supports,
 			// a setter that cannot report them must declare its modes
-			var modes []api.BatteryMode
+			var mm []api.BatteryMode
 			if keys != nil {
-				modes = batteryModes(keys)
-			} else if modes, err = declaredBatteryModes(cc.BatteryModes); err != nil {
+				mm = batteryModes(keys)
+			} else if mm, err = declaredBatteryModes(cc.BatteryModes); err != nil {
 				return nil, fmt.Errorf("battery modes: %w", err)
 			}
 
-			if len(modes) == 0 {
+			if len(mm) == 0 {
 				return nil, errors.New("battery mode: no supported modes, add batteryModes")
 			}
+			modes = implement.BatteryModes(mm...)
 
-			setMode = func(mode api.BatteryMode) error {
-				writeMu.Lock()
-				defer writeMu.Unlock()
-
+			writeMode = func(mode api.BatteryMode) error {
 				if limitController != nil && slices.Contains(batteryModesSocLimit(), mode) {
 					if err := limitController(mode); err != nil {
 						return err
@@ -164,10 +182,39 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return modeS(int64(mode))
 			}
 
+		case setPower != nil:
+			modes = batteryModesSetpointOnly
+			writeMode = func(mode api.BatteryMode) error {
+				if err := setPower(0); err != nil {
+					return err
+				}
+				if limitController != nil && slices.Contains(batteryModesSocLimit(), mode) {
+					return limitController(mode)
+				}
+				return nil
+			}
+
+		case limitController != nil:
+			implement.Has(m, implement.BatteryController(batteryModesSocLimit, limitController))
+		}
+
+		if writeMode != nil {
+			// a battery with a setpoint is handed back to normal with 0 W first: a normal that ends no setpoint
+			// leaves none behind. 0 W failing does not keep normal from being tried, both are retried.
+			setMode := func(mode api.BatteryMode) error {
+				writeMu.Lock()
+				defer writeMu.Unlock()
+
+				if mode == api.BatteryNormal && setPower != nil && cc.BatteryMode != nil {
+					return errors.Join(setPower(0), writeMode(mode))
+				}
+				return writeMode(mode)
+			}
+
 			// a mode other than normal holds only while the control cycle confirms it, with the timeout of the power
 			// setpoint
 			timeout := cc.BatteryPowerTimeout
-			if cc.BatteryPower == nil || timeout <= 0 {
+			if setPower == nil || timeout <= 0 {
 				timeout = batteryPowerTimeoutCycles * getControlInterval()
 				if cc.BatteryPowerFallback > 0 {
 					timeout = min(timeout, cc.BatteryPowerFallback)
@@ -178,7 +225,7 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return setMode(api.BatteryNormal)
 			}, timeout)
 
-			implement.Has(m, implement.BatteryController(implement.BatteryModes(modes...), func(mode api.BatteryMode) error {
+			implement.Has(m, implement.BatteryController(modes, func(mode api.BatteryMode) error {
 				if refresher != nil {
 					refresher.Stop()
 				}
@@ -190,48 +237,35 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 			}))
 			implement.Has(m, implement.BatteryModeConfirmer(modeLease.Confirm))
 
-		case limitController != nil:
-			implement.Has(m, implement.BatteryController(batteryModesSocLimit, limitController))
-		}
+			if setPower != nil {
+				powerS := func(power float64) error {
+					writeMu.Lock()
+					defer writeMu.Unlock()
+					return setPower(power)
+				}
 
-		// a power setpoint needs batteryMode, which hands control back to the device via normal
-		if cc.BatteryPower != nil {
-			if cc.BatteryMode == nil {
-				return nil, errors.New("battery power: requires batterymode")
+				// the setpoint holds only while the control cycle confirms it, then normal hands control back
+				timeout, err := batteryPowerTimeout(cc.BatteryPowerTimeout, cc.BatteryPowerRefresh, cc.BatteryPowerFallback, getControlInterval())
+				if err != nil {
+					return nil, err
+				}
+
+				refresher = newBatteryPowerRefresher(ctx, powerS, func() error {
+					return setMode(api.BatteryNormal)
+				}, cc.BatteryPowerRefresh, timeout)
+
+				// a setpoint ends a leased mode
+				implement.Has(m, implement.BatteryPowerController(func(power float64) error {
+					modeLease.Stop()
+					return refresher.Set(power)
+				}))
+				implement.Has(m, implement.BatteryPowerOverrider(refresher.Override))
+
+				// after a crash and restart the device may still hold the last setpoint: the site hands it back before
+				// the first control cycle. Building the meter writes nothing, a test or command line instance must not
+				// touch a device a running evcc controls.
+				implement.Has(m, implement.BatteryHandBacker(refresher.HandBack))
 			}
-			if powerLimiter == nil {
-				return nil, errors.New("battery power: requires maxchargepower and maxdischargepower")
-			}
-
-			setPower, err := cc.BatteryPower.FloatSetter(ctx, "batteryPower")
-			if err != nil {
-				return nil, fmt.Errorf("battery power: %w", err)
-			}
-
-			powerS := func(power float64) error {
-				writeMu.Lock()
-				defer writeMu.Unlock()
-				return setPower(power)
-			}
-
-			// the setpoint holds only while the control cycle confirms it, then normal hands control back
-			timeout, err := batteryPowerTimeout(cc.BatteryPowerTimeout, cc.BatteryPowerRefresh, cc.BatteryPowerFallback, getControlInterval())
-			if err != nil {
-				return nil, err
-			}
-
-			refresher = newBatteryPowerRefresher(ctx, powerS, func() error {
-				return setMode(api.BatteryNormal)
-			}, cc.BatteryPowerRefresh, timeout)
-
-			// a setpoint ends a leased mode
-			implement.Has(m, implement.BatteryPowerController(func(power float64) error {
-				modeLease.Stop()
-				return refresher.Set(power)
-			}))
-			implement.Has(m, implement.BatteryPowerOverrider(refresher.Override))
-		} else if cc.BatteryPowerRefresh > 0 || cc.BatteryPowerTimeout > 0 || cc.BatteryPowerFallback > 0 {
-			return nil, errors.New("battery power refresh/timeout/fallback: requires batterypower")
 		}
 
 		return m, nil

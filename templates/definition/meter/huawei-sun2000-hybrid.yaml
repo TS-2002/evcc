@@ -696,7 +696,8 @@ render: |
   # for 3 cycles, at most the fallback (batterypowertimeout), the meter writes normal at
   # once; the forced period is only the net if that write fails.
   # batterymode normal hands control back, stops the forced mode and restores the power
-  # caps 47075/47077; evcc sets normal before the first setpoint, so the caps are not written here.
+  # caps 47075/47077; evcc writes 0 W before normal and sets normal before the first setpoint,
+  # so the caps are not written here.
   batterypower:
     source: sequence
     set:

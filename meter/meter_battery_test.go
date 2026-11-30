@@ -57,7 +57,7 @@ func TestBatteryLimitSocWithBatteryMode(t *testing.T) {
 	require.Equal(t, "L10;M1;L42;M2;L80;M3;M4;", log)
 }
 
-// TestBatteryPower covers the batterypower setter: it receives the signed setpoint and requires batterymode
+// TestBatteryPower covers the batterypower setter: it receives the signed setpoint
 func TestBatteryPower(t *testing.T) {
 	ctx := context.TODO()
 
@@ -98,17 +98,9 @@ func TestBatteryPower(t *testing.T) {
 
 		log, err := logG()
 		require.NoError(t, err)
+
+		// building the meter writes nothing, the site hands back at start
 		require.Equal(t, "-2000;0;1500;", log)
-	})
-
-	t.Run("requires batterymode", func(t *testing.T) {
-		cfg := base()
-		delete(cfg, "batterymode")
-		delete(cfg, "batterymodes")
-		cfg["batterypower"] = js(`batteryPower`)
-
-		_, err := NewConfigurableFromConfig(ctx, cfg)
-		require.ErrorContains(t, err, "requires batterymode")
 	})
 
 	t.Run("requires power limits", func(t *testing.T) {

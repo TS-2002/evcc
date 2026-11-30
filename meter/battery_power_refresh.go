@@ -274,6 +274,28 @@ func (r *batteryLease[T]) check(ctx context.Context, value T) {
 	r.stop()
 }
 
+// HandBack hands control back to the device now, without a held value: at start the device may still hold the
+// last setpoint of a previous run. A failure is returned and retried each check until it succeeds or a new value is
+// set.
+func (r *batteryLease[T]) HandBack() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.stop()
+	r.active, r.expired = false, false
+
+	err := r.expire()
+	if err == nil {
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(r.ctx)
+	r.cancel = cancel
+	go r.run(ctx, r.value, r.clock.Ticker(r.checkInterval()))
+
+	return err
+}
+
 // handBack ends the held value, the next set or confirmation of the core reports the expiry
 func (r *batteryLease[T]) handBack() {
 	r.active = false

@@ -7,7 +7,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryModeConfirmer,BatteryPowerController,BatteryPowerOverrider,BatterySocLimiter,Circuit,ConsumptionLimiter,Dimmer,HEMS,Tariff
+//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryHandBacker,BatteryModeConfirmer,BatteryPowerController,BatteryPowerOverrider,BatterySocLimiter,Circuit,ConsumptionLimiter,Dimmer,HEMS,Tariff
 
 // Meter provides total active power in W
 type Meter interface {
@@ -97,7 +97,8 @@ type BatteryController interface {
 // hanging cycle never keeps the battery charging or discharging. The timeout never exceeds the device's own
 // fallback (batterypowerfallback), the time after which the device ends a setpoint by itself, which is only the net
 // below. Such a device is rewritten by its meter (batterypowerrefresh, shorter than the fallback) while the setpoint
-// holds. Any battery mode ends the setpoint, SetBatteryMode(BatteryNormal) hands control back to the device.
+// holds. Any battery mode ends the setpoint, SetBatteryMode(BatteryNormal) hands control back to the device: 0 W
+// first, then normal. Without a mode register the device has no normal of its own, every mode is a 0 W setpoint.
 type BatteryPowerController interface {
 	SetBatteryPower(power float64) error
 }
@@ -109,6 +110,14 @@ type BatteryPowerController interface {
 // forced mode nor leaves a held mode behind.
 type BatteryModeConfirmer interface {
 	ConfirmBatteryMode() error
+}
+
+// BatteryHandBacker optionally hands a battery with a power setpoint back to the device once, before the first
+// control cycle: after a crash and restart the device may still hold the last setpoint. 0 W first, then normal;
+// without a mode register 0 W. A failure is returned and retried in the background until it succeeds or a new
+// setpoint is set. Only the site calls it, a meter built for a test or the command line writes nothing.
+type BatteryHandBacker interface {
+	HandBack() error
 }
 
 // BatteryPowerOverrider optionally changes a held battery power setpoint without confirming it, for a fast guard

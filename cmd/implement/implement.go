@@ -65,6 +65,7 @@ func generate(out io.Writer) error {
 		reflect.TypeFor[api.Battery](),
 		reflect.TypeFor[api.BatteryCapacity](),
 		reflect.TypeFor[api.BatteryController](),
+		reflect.TypeFor[api.BatteryHandBacker](),
 		reflect.TypeFor[api.BatteryModeConfirmer](),
 		reflect.TypeFor[api.BatteryPowerController](),
 		reflect.TypeFor[api.BatteryPowerOverrider](),

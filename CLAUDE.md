@@ -53,3 +53,11 @@ request names its spec.
   the repository owner. Access details live in internal docs, never here.
 - Never commit secrets or site data: no sponsor token, no site `evcc.yaml`
   or `evcc.db`, no passwords, hostnames or IP addresses.
+
+- No customer names, anywhere: not in commits, pull request titles or
+  texts, code comments, templates, tests, fixtures or log excerpts. That
+  covers names of customers and sites, addresses, device serial numbers
+  and MAC addresses. Refer to a site by a neutral description ("a site
+  with a Huawei SUN2000 battery", "test site A"). This applies without
+  exception to everything in this repository and to everything posted at
+  evcc.

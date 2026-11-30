@@ -61,3 +61,9 @@ request names its spec.
   with a Huawei SUN2000 battery", "test site A"). This applies without
   exception to everything in this repository and to everything posted at
   evcc.
+
+- One timer. evcc runs everything on the site cycle; this fork adds exactly
+  one more, the guard, for hardware protection. Do not add further timers,
+  background threads or polling loops. If something seems to need its own
+  clock, it belongs in the cycle or in the guard, or it needs an explicit
+  decision first.

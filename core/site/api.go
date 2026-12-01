@@ -119,6 +119,10 @@ type API interface {
 	SetBatteryDischargeControl(bool) error
 	GetBatteryGridDischarge() bool
 	SetBatteryGridDischarge(bool) error
+	// GetBatteryGridCharge returns whether a battery power setpoint may charge from the grid
+	GetBatteryGridCharge() bool
+	// SetBatteryGridCharge sets whether a battery power setpoint may charge from the grid
+	SetBatteryGridCharge(bool) error
 
 	//
 	// battery control external

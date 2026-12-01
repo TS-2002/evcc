@@ -565,6 +565,34 @@ func (site *Site) SetBatteryGridDischarge(val bool) error {
 	return nil
 }
 
+// GetBatteryGridCharge returns whether a battery power setpoint may charge from the grid
+func (site *Site) GetBatteryGridCharge() bool {
+	site.RLock()
+	defer site.RUnlock()
+	return site.batteryGridCharge
+}
+
+// SetBatteryGridCharge sets whether a battery power setpoint may charge from the grid. Off, it charges at most the
+// surplus measured in the cycle. It takes effect in the next cycle.
+func (site *Site) SetBatteryGridCharge(val bool) error {
+	site.log.DEBUG.Println("set battery grid charge:", val)
+
+	if !site.hasBatteryControl() {
+		return ErrBatteryControlNotAvailable
+	}
+
+	site.Lock()
+	defer site.Unlock()
+
+	if site.batteryGridCharge != val {
+		site.batteryGridCharge = val
+		settings.SetBool(keys.BatteryGridCharge, val)
+		site.publish(keys.BatteryGridCharge, val)
+	}
+
+	return nil
+}
+
 // GetSolarAdjusted returns if the solar forecast is adjusted to real production data
 func (site *Site) GetSolarAdjusted() bool {
 	site.RLock()

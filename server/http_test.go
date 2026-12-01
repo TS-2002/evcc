@@ -118,3 +118,53 @@ func TestCrossOrigin(t *testing.T) {
 		})
 	}
 }
+
+type gridChargeStub struct {
+	siteStub
+	charge *bool
+	limit  **float64
+}
+
+func (s gridChargeStub) GetBatteryGridCharge() bool          { return *s.charge }
+func (s gridChargeStub) SetBatteryGridCharge(v bool) error   { *s.charge = v; return nil }
+func (s gridChargeStub) GetBatteryGridChargeLimit() *float64 { return *s.limit }
+func (s gridChargeStub) SetBatteryGridChargeLimit(v *float64) error {
+	*s.limit = v
+	return nil
+}
+
+// TestBatteryGridChargeRoute guards that the grid charge switch and the grid charge price limit keep their own routes
+func TestBatteryGridChargeRoute(t *testing.T) {
+	var (
+		charge bool
+		limit  *float64
+	)
+
+	srv := NewHTTPd("", NewSocketHub(), Customization{})
+	srv.RegisterSiteHandlers(gridChargeStub{charge: &charge, limit: &limit})
+
+	ts := httptest.NewServer(srv.Router())
+	t.Cleanup(ts.Close)
+
+	post := func(path string) string {
+		resp, err := http.Post(ts.URL+path, "", nil)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, path)
+		b, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return string(b)
+	}
+
+	assert.JSONEq(t, `true`, post("/api/batterygridcharge/1"))
+	assert.True(t, charge)
+	assert.Nil(t, limit)
+
+	post("/api/batterygridchargelimit/0.1")
+	require.NotNil(t, limit)
+	assert.Equal(t, 0.1, *limit)
+	assert.True(t, charge)
+
+	assert.JSONEq(t, `false`, post("/api/batterygridcharge/false"))
+	assert.False(t, charge)
+}

@@ -54,6 +54,7 @@ const (
 	BatteryGridDischargeLimit  = "batteryGridDischargeLimit"
 	BatteryGridDischargeActive = "batteryGridDischargeActive"
 	BatteryGridDischarge       = "batteryGridDischarge"
+	BatteryGridCharge          = "batteryGridCharge"
 	BufferSoc                  = "bufferSoc"
 	BufferStartSoc             = "bufferStartSoc"
 

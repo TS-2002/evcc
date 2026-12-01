@@ -95,6 +95,7 @@ type Site struct {
 	batteryGridChargeLimit    *float64 // grid charging limit
 	batteryGridDischargeLimit *float64 // grid discharging (feed-in) limit
 	batteryGridDischarge      bool     // allow battery discharge to grid (experimental)
+	batteryGridCharge         bool     // allow a battery power setpoint to charge from grid
 
 	// grid settings
 	gridExportLimit float64 // static grid export power limit in W, 0 = disabled
@@ -416,6 +417,21 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 	return nil
 }
 
+// restoreBatteryGridSwitches restores the grid charge and discharge switches, off when never set
+func (site *Site) restoreBatteryGridSwitches() error {
+	if v, err := settings.Bool(keys.BatteryGridDischarge); err == nil {
+		if err := site.SetBatteryGridDischarge(v); err != nil && !errors.Is(err, ErrBatteryControlNotAvailable) {
+			return err
+		}
+	}
+	if v, err := settings.Bool(keys.BatteryGridCharge); err == nil {
+		if err := site.SetBatteryGridCharge(v); err != nil && !errors.Is(err, ErrBatteryControlNotAvailable) {
+			return err
+		}
+	}
+	return nil
+}
+
 // NewSite creates a Site with sane defaults
 func NewSite() *Site {
 	site := &Site{
@@ -491,10 +507,8 @@ func (site *Site) restoreSettings() error {
 			return err
 		}
 	}
-	if v, err := settings.Bool(keys.BatteryGridDischarge); err == nil {
-		if err := site.SetBatteryGridDischarge(v); err != nil && !errors.Is(err, ErrBatteryControlNotAvailable) {
-			return err
-		}
+	if err := site.restoreBatteryGridSwitches(); err != nil {
+		return err
 	}
 	if v, err := settings.Float(keys.ResidualPower); err == nil {
 		if err := site.SetResidualPower(v); err != nil {
@@ -1553,6 +1567,7 @@ func (site *Site) prepare() {
 	site.publish(keys.BatteryMode, site.batteryMode)
 	site.publish(keys.BatteryDischargeControl, site.batteryDischargeControl)
 	site.publish(keys.BatteryGridDischarge, site.batteryGridDischarge)
+	site.publish(keys.BatteryGridCharge, site.batteryGridCharge)
 	site.publish(keys.SolarAdjusted, site.solarAdjusted)
 	site.publish(keys.ResidualPower, site.GetResidualPower())
 	site.publish(keys.GridExportLimit, site.GetGridExportLimit())

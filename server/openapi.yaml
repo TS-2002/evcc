@@ -181,6 +181,18 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/BooleanResult"
+  /batterygridcharge/{enable}:
+    post:
+      operationId: setBatteryGridCharge
+      summary: Control battery grid charge
+      description: "Allow an external battery power setpoint to charge the home battery from the grid. Off, the setpoint charges at most the surplus measured in the control cycle. Takes effect in the next cycle."
+      tags:
+        - battery
+      parameters:
+        - $ref: "#/components/parameters/enable"
+      responses:
+        "200":
+          $ref: "#/components/responses/BooleanResult"
   /batterygriddischarge/{enable}:
     post:
       operationId: setBatteryGridDischarge

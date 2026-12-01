@@ -25,7 +25,8 @@ func (site *Site) hasBatteryControl() bool {
 	for _, dev := range site.batteryMeters {
 		meter := dev.Instance()
 
-		if api.HasCap[api.BatteryController](meter) {
+		// a device may take a power setpoint without battery modes
+		if api.HasCap[api.BatteryController](meter) || api.HasCap[api.BatteryPowerController](meter) {
 			return true
 		}
 	}

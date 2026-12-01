@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/api/implement"
@@ -36,6 +37,8 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		LimitSoc              *plugin.Config // optional
 		BatteryMode           *plugin.Config // optional
 		BatteryModes          []string       // optional, modes supported by batteryMode if it cannot report them itself
+		BatteryPower          *plugin.Config // optional, power setpoint in W, positive discharges
+		BatteryTimeout        time.Duration  // optional, the device ends a held mode or setpoint by itself after this long
 	}
 
 	if err := util.DecodeOther(other, &cc); err != nil {
@@ -128,17 +131,44 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				return nil, errors.New("battery mode: no supported modes, add batteryModes")
 			}
 
-			implement.Has(m, implement.BatteryController(implement.BatteryModes(modes...), func(mode api.BatteryMode) error {
+			setMode := func(mode api.BatteryMode) error {
 				if limitController != nil && slices.Contains(batteryModesSocLimit(), mode) {
 					if err := limitController(mode); err != nil {
 						return err
 					}
 				}
 				return modeS(int64(mode))
-			}))
+			}
+
+			// a power setpoint needs normal to hand control back, and a device fallback for when evcc stops
+			var setPower func(float64) error
+			if cc.BatteryPower != nil {
+				if cc.BatteryTimeout <= 0 {
+					return nil, errors.New("battery power: requires batterytimeout")
+				}
+				if powerLimiter == nil {
+					return nil, errors.New("battery power: requires maxchargepower and maxdischargepower")
+				}
+				if setPower, err = cc.BatteryPower.FloatSetter(ctx, "batteryPower"); err != nil {
+					return nil, fmt.Errorf("battery power: %w", err)
+				}
+			}
+
+			ctrl := newBatteryControl(setMode, setPower, cc.BatteryTimeout)
+			implement.Has(m, implement.BatteryController(implement.BatteryModes(modes...), ctrl.SetBatteryMode))
+			if setPower != nil {
+				implement.Has[api.BatteryPowerController](m, ctrl)
+			}
+			if cc.BatteryTimeout > 0 {
+				implement.Has[api.BatteryRefresher](m, ctrl)
+			}
 
 		case limitController != nil:
 			implement.Has(m, implement.BatteryController(batteryModesSocLimit, limitController))
+		}
+
+		if cc.BatteryMode == nil && (cc.BatteryPower != nil || cc.BatteryTimeout > 0) {
+			return nil, errors.New("battery power and timeout: require batterymode")
 		}
 
 		return m, nil

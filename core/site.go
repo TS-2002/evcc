@@ -121,6 +121,12 @@ type Site struct {
 	batteryModeExternalTimer time.Time                  // Battery mode timer for external control
 	batteryModeApplied       map[string]api.BatteryMode // Battery mode last applied per battery meter
 
+	batteryPowerExternal      *float64        // external battery power setpoint, positive discharges
+	batteryPowerExternalTimer time.Time       // last refresh of the external setpoint
+	batteryPowerReleased      bool            // power controlled batteries were handed back to normal
+	batteryPowerExcluded      map[string]bool // batteries whose device timeout is too short for the interval
+	cycle                     uint64          // control cycles completed
+
 	optimizer optimizerState // optimizer runs, cached results and suggestions
 
 	solarScaleCached func() (float64, error) // util.Cached wrapper around querySolarScale
@@ -833,26 +839,31 @@ func (site *Site) updateBatteryMeters() {
 			}
 		}
 
-		if bpl, ok := api.Cap[api.BatteryPowerLimiter](meter); ok && maxDischargePower >= 0 {
-			empty := mm[i].Soc != nil && mm[i].MinSoc != nil && *mm[i].Soc <= *mm[i].MinSoc
+		// power limits, read once per cycle for the discharge cap and the power setpoint
+		if bpl, ok := api.Cap[api.BatteryPowerLimiter](meter); ok {
+			if charge, discharge, err := bpl.GetPowerLimits(); err == nil {
+				mm[i].MaxChargePower, mm[i].MaxDischargePower = new(charge), new(discharge)
+			} else {
+				site.log.ERROR.Printf("battery %d power limits: %v", i+1, err)
+			}
+		}
 
+		if maxDischargePower >= 0 && mm[i].MaxDischargePower != nil {
+			empty := mm[i].Soc != nil && mm[i].MinSoc != nil && *mm[i].Soc <= *mm[i].MinSoc
 			if !empty {
-				_, discharge, err := bpl.GetPowerLimits()
-				if err != nil {
-					site.log.ERROR.Printf("battery %d power limits: %v", i+1, err)
-					maxDischargePower = -1 // unknown limit disables the cap
-				} else {
-					maxDischargePower += discharge
-				}
+				maxDischargePower += *mm[i].MaxDischargePower
 			}
 		} else {
-			maxDischargePower = -1 // any battery without a limit disables the cap
+			maxDischargePower = -1 // any battery without a known limit disables the cap
 		}
 
 		ctrl, controllable := api.Cap[api.BatteryController](meter)
 		mm[i].Controllable = new(controllable)
 		if controllable {
 			mm[i].Modes = lo.Map(ctrl.BatteryModes(), func(m api.BatteryMode, _ int) string { return m.String() })
+		}
+		if site.batteryPowerControl(dev) {
+			mm[i].PowerControl = new(true)
 		}
 	}
 
@@ -1390,7 +1401,11 @@ func (site *Site) update(lp updater) {
 	}
 	site.publish(keys.BatteryGridDischargeActive, batteryGridDischargeActive)
 
-	site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
+	// an external power setpoint replaces the battery mode logic, no mode is written while it holds
+	if !site.updateBatteryPower() {
+		site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
+	}
+	site.refreshBatteries()
 
 	// re-evaluate against the updated loadpoint state
 	site.publishSuggestions()
@@ -1622,6 +1637,8 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 	if max := 30 * time.Second; interval < max {
 		site.log.INFO.Printf("interval <%.0fs can lead to unexpected behavior, see https://docs.evcc.io/docs/reference/configuration/interval", max.Seconds())
 	}
+
+	site.checkBatteryTimeouts(interval)
 
 	loadpointChan := make(chan updater)
 	if site.IsConfigured() {

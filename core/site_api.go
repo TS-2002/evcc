@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -752,7 +753,7 @@ func (site *Site) GetBatteryModeExternal() api.BatteryMode {
 	return site.batteryModeExternal
 }
 
-// SetBatteryModeExternal sets the external battery mode
+// SetBatteryModeExternal sets the external battery mode, a mode replaces an external power setpoint
 func (site *Site) SetBatteryModeExternal(mode api.BatteryMode) error {
 	site.log.DEBUG.Printf("set external battery mode: %s", mode.String())
 
@@ -764,6 +765,10 @@ func (site *Site) SetBatteryModeExternal(mode api.BatteryMode) error {
 	defer site.Unlock()
 
 	disable := mode == api.BatteryUnknown
+
+	if !disable {
+		site.setBatteryPowerExternal(nil)
+	}
 
 	if mode != site.batteryModeExternal {
 		site.batteryModeExternal = mode
@@ -800,4 +805,64 @@ func (site *Site) batteryModeWatchdogExpired() bool {
 	}
 
 	return false
+}
+
+// GetBatteryPowerExternal returns the external battery power setpoint in W, positive discharges, nil without one
+func (site *Site) GetBatteryPowerExternal() *float64 {
+	site.RLock()
+	defer site.RUnlock()
+	if site.batteryPowerExternal == nil {
+		return nil
+	}
+	return new(*site.batteryPowerExternal)
+}
+
+// SetBatteryPowerExternal sets the power of the batteries with a power setpoint in W, measured at the battery
+// meter: positive discharges, negative charges, 0 holds the batteries idle. It replaces the external battery mode
+// and ends a minute after it was last set. nil hands the batteries back to normal.
+func (site *Site) SetBatteryPowerExternal(power *float64) error {
+	if power != nil {
+		site.log.DEBUG.Printf("set external battery power: %.0fW", *power)
+
+		if math.IsNaN(*power) || math.IsInf(*power, 0) {
+			return fmt.Errorf("invalid battery power: %v", *power)
+		}
+
+		site.RLock()
+		ok := site.hasBatteryPowerControl()
+		site.RUnlock()
+
+		if !ok {
+			return ErrBatteryControlNotAvailable
+		}
+	} else {
+		site.log.DEBUG.Println("set external battery power: none")
+	}
+
+	site.Lock()
+	defer site.Unlock()
+
+	if power != nil {
+		power = new(*power)
+		site.batteryPowerExternalTimer = time.Now()
+
+		if site.batteryModeExternal != api.BatteryUnknown {
+			site.batteryModeExternal = api.BatteryUnknown
+			site.publish(keys.BatteryModeExternal, site.batteryModeExternal)
+		}
+	}
+
+	site.setBatteryPowerExternal(power)
+
+	return nil
+}
+
+// setBatteryPowerExternal sets and publishes the external power setpoint, the site must be locked
+func (site *Site) setBatteryPowerExternal(power *float64) {
+	if power == nil && site.batteryPowerExternal == nil {
+		return
+	}
+
+	site.batteryPowerExternal = power
+	site.publish(keys.BatteryPowerExternal, power)
 }

@@ -126,6 +126,10 @@ type API interface {
 
 	// GetBatteryModeExternal returns the external battery mode
 	GetBatteryModeExternal() api.BatteryMode
+	// GetBatteryPowerExternal returns the external battery power setpoint in W, positive discharges, nil without one
+	GetBatteryPowerExternal() *float64
+	// SetBatteryPowerExternal sets the external battery power setpoint in W, positive discharges, nil releases it
+	SetBatteryPowerExternal(*float64) error
 	// SetBatteryModeExternal sets the external battery mode
 	SetBatteryModeExternal(api.BatteryMode) error
 }

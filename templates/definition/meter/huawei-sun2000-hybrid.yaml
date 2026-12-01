@@ -387,6 +387,18 @@ render: |
                   out := rated
                   if limit < rated { out = limit }
                   out
+              {{- if not .forceaccharging }}
+              # grid charging is only enabled while charging from the grid, allowing standby
+              - source: const
+                value: 0 # Disable
+                set:
+                  source: modbus
+                  {{- include "modbus" . | indent 16 }}
+                  register:
+                    address: 47087 # Charge from grid
+                    type: writesingle
+                    encoding: uint16
+              {{- end }}
           - case: 2 # holddischarge
             set:
               source: sequence
@@ -435,6 +447,16 @@ render: |
             set:
               source: sequence
               set:
+              # a forced charge without it may neither draw from the grid nor wake a battery in standby
+              - source: const
+                value: 1 # Enable
+                set:
+                  source: modbus
+                  {{- include "modbus" . | indent 16 }}
+                  register:
+                    address: 47087 # Charge from grid
+                    type: writesingle
+                    encoding: uint16
               # register 47075 is range-checked: a maxchargepower above the
               # inverter rated max (37046) is rejected, so clamp before writing
               - source: go
@@ -782,6 +804,30 @@ render: |
             address: 47246 # Forcible charge/discharge setting mode
             type: writesingle
             encoding: uint16
+      # a charge setpoint enables grid charging before the forced mode, see batterymode charge
+      - source: go
+        out:
+          - name: value
+            type: int
+            config:
+              source: ifelse
+              if:
+                source: const
+                value: 1 # Enable
+                set:
+                  source: modbus
+                  {{- include "modbus" . | indent 16 }}
+                  register:
+                    address: 47087 # Charge from grid
+                    type: writesingle
+                    encoding: uint16
+              else:
+                source: sleep
+                duration: 0s
+        script: |
+          charge := 0
+          if int(-batteryPower) > 0 { charge = 1 }
+          charge
       - source: go
         out:
           - name: value

@@ -7,6 +7,7 @@ import (
 
 	sunspec "github.com/andig/gosunspec"
 	"github.com/andig/gosunspec/memory"
+	"github.com/andig/gosunspec/models/model124"
 	"github.com/andig/gosunspec/models/model704"
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/util"
@@ -175,4 +176,51 @@ func TestSunspecConcurrentSharedDevice(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+// TestSunspecFloatSetterScaleBeforeRound writes the raw register from the scaled value,
+// so a point with a negative scale factor keeps its full resolution (SunSpec 124 rates in 0.01 %).
+func TestSunspecFloatSetterScaleBeforeRound(t *testing.T) {
+	for _, c := range []struct {
+		point, sfPoint string
+		sf             sunspec.ScaleFactor
+		scale, val     float64
+		want           int64
+	}{
+		{model124.OutWRte, model124.InOutWRte_SF, -2, 1, 5.5, 550},
+		{model124.OutWRte, model124.InOutWRte_SF, -2, 1, 5.504, 550},
+		{model124.InWRte, model124.InOutWRte_SF, -2, 1, -5.51, -551},
+		{model124.InWRte, model124.InOutWRte_SF, -2, -1, 5.51, -551},
+		{model124.OutWRte, model124.InOutWRte_SF, 0, 1, 5.5, 6},
+		{model124.WChaMax, model124.WChaMax_SF, 1, 1, 18176, 1818},
+	} {
+		slab, err := memory.NewSlabBuilder().AddModel(model124.ModelID).Build()
+		require.NoError(t, err)
+		arr, err := memory.Open(slab)
+		require.NoError(t, err)
+		devices := arr.Collect(sunspec.AllDevices)
+		require.NotEmpty(t, devices)
+
+		block := devices[0].MustModel(sunspec.ModelId(model124.ModelID)).MustBlock(0)
+		dev := &sunspecDevice{SunSpec: sunsdev.NewDevice("test")}
+		require.NoError(t, dev.InitializeWithTree(devices))
+
+		block.MustPoint(c.sfPoint).SetScaleFactor(c.sf)
+		require.NoError(t, block.Write(c.sfPoint))
+
+		mb := &ModbusSunspec{
+			device: dev,
+			op:     modbus.SunSpecOperation{Model: model124.ModelID, Point: c.point},
+			scale:  c.scale,
+		}
+
+		set, err := mb.FloatSetter("")
+		require.NoError(t, err)
+		require.NoError(t, set(c.val))
+
+		require.NoError(t, block.Read(c.point))
+		got, err := pointInt64(block.MustPoint(c.point))
+		require.NoError(t, err)
+		assert.Equal(t, c.want, got, "%s sf %d value %v", c.point, c.sf, c.val)
+	}
 }

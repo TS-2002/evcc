@@ -287,23 +287,40 @@ func (m *ModbusSunspec) FloatSetter(_ string) (func(float64) error, error) {
 		defer m.device.mu.Unlock()
 
 		val = val * m.scale
-		switch typ {
-		case typelabel.Float32:
+		if typ == typelabel.Float32 {
 			point.SetFloat32(float32(val))
+			return block.Write(m.op.Point)
+		}
+
+		// scale before rounding, otherwise e.g. a 0.01 % point is only settable in whole percent
+		raw := math.Round(val * math.Pow(10, -float64(sunspecScaleFactor(point))))
+		switch typ {
 		case typelabel.Int16:
-			point.SetValue(int16(math.Round(val)))
+			point.SetInt16(int16(raw))
 		case typelabel.Int32:
-			point.SetValue(int32(math.Round(val)))
+			point.SetInt32(int32(raw))
 		case typelabel.Uint16:
-			point.SetValue(uint16(math.Round(val)))
+			point.SetUint16(uint16(raw))
 		case typelabel.Uint32:
-			point.SetValue(uint32(math.Round(val)))
+			point.SetUint32(uint32(raw))
 		default:
 			return fmt.Errorf("invalid point type: %s", typ)
 		}
 
 		return block.Write(m.op.Point)
 	}, nil
+}
+
+// sunspecScaleFactor returns the point's scale factor, 0 if it has none or it is not implemented
+func sunspecScaleFactor(point sunspec.Point) int16 {
+	p, ok := point.(interface{ ScaleFactorValue() int16 })
+	if !ok {
+		return 0
+	}
+	if sf := p.ScaleFactorValue(); sf != math.MinInt16 {
+		return sf
+	}
+	return 0
 }
 
 var _ IntSetter = (*Modbus)(nil)

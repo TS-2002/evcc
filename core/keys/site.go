@@ -80,6 +80,9 @@ const (
 	BatteryModeExternal  = "batteryModeExternal"
 	BatteryPowerExternal = "batteryPowerExternal"
 
+	// end of a control cycle with its measurement
+	Cycle = "cycle"
+
 	// smart charging
 	SmartCostAvailable           = "smartCostAvailable"           // smart cost available
 	SmartFeedInPriorityAvailable = "smartFeedInPriorityAvailable" // smart feed-in priority available

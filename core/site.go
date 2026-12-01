@@ -390,9 +390,9 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 		site.curtailers = append(site.curtailers, dev)
 	}
 
-	// revert battery mode on shutdown
+	// revert battery mode and power setpoint on shutdown
 	shutdown.Register(func() {
-		if mode := site.GetBatteryMode(); batteryModeModified(mode) {
+		if mode := site.GetBatteryMode(); batteryModeModified(mode) || !site.batteryPowerReleased {
 			if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
 				site.log.ERROR.Println("battery mode:", err)
 			}
@@ -1370,8 +1370,9 @@ func (site *Site) update(lp updater) {
 	site.updateCircuits()
 	site.applyHemsLimits()
 
-	if state, err := site.updateMeters(); err != nil {
-		site.log.ERROR.Println(err)
+	state, meterErr := site.updateMeters()
+	if meterErr != nil {
+		site.log.ERROR.Println(meterErr)
 	} else {
 		if sponsor.IsAuthorized() && optimizerEnabled() {
 			site.reapplySuggestions(time.Now())
@@ -1414,6 +1415,11 @@ func (site *Site) update(lp updater) {
 
 	// slot from cycle start, all collectors have persisted the previous one by now
 	site.publish(keys.HistoryUpdated, slot)
+
+	// last: one message with this cycle's measurement, none without one
+	if meterErr == nil {
+		site.publishCycle(state)
+	}
 }
 
 // updatePower calculates the site power balance and updates the given loadpoint

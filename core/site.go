@@ -16,6 +16,7 @@ import (
 	"github.com/evcc-io/evcc/cmd/shutdown"
 	"github.com/evcc-io/evcc/core/circuit"
 	"github.com/evcc-io/evcc/core/coordinator"
+	"github.com/evcc-io/evcc/core/guard"
 	"github.com/evcc-io/evcc/core/keys"
 	"github.com/evcc-io/evcc/core/loadpoint"
 	"github.com/evcc-io/evcc/core/metrics"
@@ -126,6 +127,10 @@ type Site struct {
 	batteryPowerReleased      bool            // power controlled batteries were handed back to normal
 	batteryPowerExcluded      map[string]bool // batteries whose device timeout is too short for the interval
 	cycle                     uint64          // control cycles completed
+
+	guard          *guard.Guard             // fast guard of the root circuit beside the control cycle
+	batteryWriters map[string]*guard.Writer // write path per guarded battery
+	guardActive    map[string]bool          // batteries with a running guard intervention
 
 	optimizer optimizerState // optimizer runs, cached results and suggestions
 
@@ -389,6 +394,9 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 		}
 		site.curtailers = append(site.curtailers, dev)
 	}
+
+	// every write to a controllable battery goes through its guard writer
+	site.configureGuards()
 
 	// revert battery mode and power setpoint on shutdown
 	shutdown.Register(func() {
@@ -1403,7 +1411,14 @@ func (site *Site) update(lp updater) {
 	site.publish(keys.BatteryGridDischargeActive, batteryGridDischargeActive)
 
 	// an external power setpoint replaces the battery mode logic, no mode is written while it holds
+	ended := site.updateGuardInterventions()
 	if !site.updateBatteryPower() {
+		if mode := site.GetBatteryMode(); ended && batteryModeModified(mode) {
+			// the guard changed the device behind an unchanged site mode
+			if err := site.applyBatteryMode(mode); err != nil {
+				site.log.ERROR.Println("battery mode:", err)
+			}
+		}
 		site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
 	}
 	site.refreshBatteries()
@@ -1645,6 +1660,7 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 	}
 
 	site.checkBatteryTimeouts(interval)
+	site.runGuard(stopC)
 
 	loadpointChan := make(chan updater)
 	if site.IsConfigured() {

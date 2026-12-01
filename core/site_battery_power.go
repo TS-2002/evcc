@@ -165,7 +165,7 @@ func (site *Site) applyBatteryPower(total float64) {
 		}
 
 		bpc, _ := api.Cap[api.BatteryPowerController](b.dev.Instance())
-		if err := bpc.SetBatteryPower(power); err != nil {
+		if err := site.batteryPowerSetter(b.dev.Config().Name, bpc).SetBatteryPower(power); err != nil {
 			site.log.ERROR.Printf("battery %s: set power: %v", title, err)
 			continue
 		}
@@ -181,7 +181,7 @@ func (site *Site) applyBatteryPower(total float64) {
 func (site *Site) refreshBatteries() {
 	for _, dev := range site.batteryMeters {
 		if r, ok := api.Cap[api.BatteryRefresher](dev.Instance()); ok {
-			if err := r.RefreshBattery(); err != nil {
+			if err := site.batteryRefresher(dev.Config().Name, r).RefreshBattery(); err != nil {
 				site.log.ERROR.Printf("battery %s: refresh: %v", deviceTitleOrName(dev), err)
 			}
 		}

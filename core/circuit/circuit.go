@@ -34,6 +34,10 @@ type Circuit struct {
 	getMaxCurrent func() (float64, error) // dynamic max allowed current
 	getMaxPower   func() (float64, error) // dynamic max allowed power
 
+	lastMaxCurrent *float64     // dynamic max current as read last, for the guard
+	lastMaxPower   *float64     // dynamic max power as read last, for the guard
+	guard          *GuardConfig // fast guard beside the control cycle, nil = off
+
 	current float64
 	power   float64
 
@@ -58,6 +62,7 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.C
 		GetMaxCurrent *plugin.Config // dynamic max allowed current
 		GetMaxPower   *plugin.Config // dynamic max allowed power
 		Timeout       time.Duration  // timeout between meter updates
+		Guard         any            // fast guard: unset or true = on with defaults, false = off, or its settings
 	}{
 		Timeout: time.Minute,
 	}
@@ -89,6 +94,12 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.C
 	if err != nil {
 		return nil, err
 	}
+
+	guard, err := guardConfig(cc.Guard, meter != nil)
+	if err != nil {
+		return nil, fmt.Errorf("guard: %w", err)
+	}
+	circuit.SetGuard(guard)
 
 	circuit.getMaxCurrent, err = cc.GetMaxCurrent.FloatGetter(ctx)
 	if err != nil {
@@ -192,6 +203,9 @@ func (c *Circuit) GetMaxPower() float64 {
 	if c.getMaxPower != nil {
 		res, err := c.getMaxPower()
 		if err == nil {
+			c.mu.Lock()
+			c.lastMaxPower = &res
+			c.mu.Unlock()
 			return res
 		}
 		c.log.WARN.Printf("get max power: %v", err)
@@ -236,6 +250,9 @@ func (c *Circuit) GetMaxCurrent() float64 {
 	if c.getMaxCurrent != nil {
 		res, err := c.getMaxCurrent()
 		if err == nil {
+			c.mu.Lock()
+			c.lastMaxCurrent = &res
+			c.mu.Unlock()
 			return res
 		}
 		c.log.WARN.Printf("get max current: %v", err)

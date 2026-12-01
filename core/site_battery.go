@@ -312,7 +312,7 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 		}
 		deviceMode = applyMode
 
-		if err := batCtrl.SetBatteryMode(deviceMode); err != nil {
+		if err := site.batteryModeSetter(name, batCtrl).SetBatteryMode(deviceMode); err != nil {
 			if !errors.Is(err, api.ErrNotAvailable) {
 				return err
 			}

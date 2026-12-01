@@ -220,3 +220,21 @@ func TestCycleNotAvailable(t *testing.T) {
 	require.True(t, ok)
 	assert.Nil(t, c.BatterySoc, "soc not available")
 }
+
+// TestGridNotAvailableWithPowerControl guards that with a power controlled battery a grid power marked as not
+// available fails like a read error, the balance keeps no old value, and is ignored as before without one
+func TestGridNotAvailableWithPowerControl(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	grid := api.NewMockMeter(ctrl)
+	site := powerSite(powerBatteryMock(ctrl).meter)
+	site.gridMeter = config.NewStaticDevice(config.Named{Name: "grid"}, api.Meter(grid))
+
+	grid.EXPECT().CurrentPower().Return(0.0, api.ErrNotAvailable).Times(1)
+	assert.Error(t, site.updateGridMeter())
+	assert.False(t, site.gridFresh)
+
+	without := &Site{log: util.NewLogger("foo"), gridMeter: site.gridMeter}
+	grid.EXPECT().CurrentPower().Return(0.0, api.ErrNotAvailable).Times(1)
+	assert.NoError(t, without.updateGridMeter())
+}

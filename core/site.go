@@ -875,7 +875,13 @@ func (site *Site) updateBatteryMeters() {
 				site.log.DEBUG.Printf("battery %d soc: %.0f%%", i+1, batSoc)
 			} else {
 				socFresh = false
-				site.log.ERROR.Printf("battery %d soc: %v", i+1, err)
+
+				// a soc the device marks as not available is expected, a failed read is not
+				if errors.Is(err, api.ErrNotAvailable) {
+					site.log.DEBUG.Printf("battery %d soc: %v", i+1, err)
+				} else {
+					site.log.ERROR.Printf("battery %d soc: %v", i+1, err)
+				}
 
 				// keep the last known soc and capacity, a failed read would otherwise count as 0%
 				if i < len(prev) && prev[i].Soc != nil {
@@ -1124,7 +1130,9 @@ func (site *Site) updateGridMeter() error {
 		site.Unlock()
 
 		site.log.DEBUG.Printf("grid power: %.0fW", res)
-	} else if !errors.Is(err, api.ErrNotAvailable) {
+	} else if !errors.Is(err, api.ErrNotAvailable) || site.hasBatteryPowerControl() {
+		// with the power setpoint the grid meter marks a value it did not measure as not available: like a failed
+		// read, neither kept in the balance nor published as 0 W
 		return fmt.Errorf("grid power: %v", err)
 	}
 

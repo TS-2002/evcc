@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -144,6 +145,11 @@ type siteState struct {
 	excessDCPower float64            // PV excess DC charge power (hybrid only)
 	auxPower      float64            // Aux power
 	battery       types.BatteryState // Battery cached and published state
+
+	// read in this cycle, not estimated or kept from before
+	gridFresh         bool
+	batteryPowerFresh bool
+	batterySocFresh   bool
 }
 
 // state returns a copy of the cached measurement state
@@ -673,7 +679,14 @@ func (site *Site) publishLoadpoint(id int, key string, val any) {
 }
 
 func (site *Site) collectMeters(key string, meters []config.Device[api.Meter]) []types.Measurement {
+	mm, _ := site.collectMetersFresh(key, meters)
+	return mm
+}
+
+// collectMetersFresh collects the meters and reports per meter whether its power was read in this cycle
+func (site *Site) collectMetersFresh(key string, meters []config.Device[api.Meter]) ([]types.Measurement, []bool) {
 	mm := make([]types.Measurement, len(meters))
+	fresh := make([]bool, len(meters))
 
 	fun := func(i int, dev config.Device[api.Meter]) {
 		meter := dev.Instance()
@@ -695,6 +708,7 @@ func (site *Site) collectMeters(key string, meters []config.Device[api.Meter]) [
 		power, err := backoff.RetryWithData(meter.CurrentPower, modbus.Backoff())
 		if err == nil {
 			mm[i].Power = power
+			fresh[i] = true
 			site.log.DEBUG.Printf("%s %d power: %.0fW", key, i+1, power)
 		} else if !errors.Is(err, api.ErrNotAvailable) {
 			if b.Len() > 0 {
@@ -731,7 +745,7 @@ func (site *Site) collectMeters(key string, meters []config.Device[api.Meter]) [
 	}
 	wg.Wait()
 
-	return mm
+	return mm, fresh
 }
 
 // updatePvMeters updates pv meters. All measurements are optional.
@@ -805,7 +819,8 @@ func (site *Site) updateBatteryMeters() {
 		return
 	}
 
-	mm := site.collectMeters("battery", site.batteryMeters)
+	mm, powerFresh := site.collectMetersFresh("battery", site.batteryMeters)
+	socFresh := true
 	prev := site.state().battery.Devices
 
 	var maxDischargePower float64
@@ -828,6 +843,7 @@ func (site *Site) updateBatteryMeters() {
 
 				site.log.DEBUG.Printf("battery %d soc: %.0f%%", i+1, batSoc)
 			} else {
+				socFresh = false
 				site.log.ERROR.Printf("battery %d soc: %v", i+1, err)
 
 				// keep the last known soc and capacity, a failed read would otherwise count as 0%
@@ -922,6 +938,8 @@ func (site *Site) updateBatteryMeters() {
 		return *m.ReturnEnergy
 	})
 	site.battery.Devices = mm
+	site.batteryPowerFresh = !slices.Contains(powerFresh, false)
+	site.batterySocFresh = socFresh && !socFailed
 
 	battery := site.battery
 	site.Unlock()
@@ -1051,6 +1069,10 @@ func (site *Site) updateExtMeters() {
 
 // updateGridMeter updates grid meter
 func (site *Site) updateGridMeter() error {
+	site.Lock()
+	site.gridFresh = false
+	site.Unlock()
+
 	if site.gridMeter == nil {
 		return nil
 	}
@@ -1066,7 +1088,7 @@ func (site *Site) updateGridMeter() error {
 		mm.Power = res
 
 		site.Lock()
-		site.gridPower = res
+		site.gridPower, site.gridFresh = res, true
 		site.Unlock()
 
 		site.log.DEBUG.Printf("grid power: %.0fW", res)
@@ -1433,7 +1455,7 @@ func (site *Site) update(lp updater) {
 
 	// last: one message with this cycle's measurement, none without one
 	if meterErr == nil {
-		site.publishCycle(state)
+		site.publishCycle(time.Now())
 	}
 }
 

@@ -1,51 +1,129 @@
 package core
 
 import (
-	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/keys"
+	"github.com/evcc-io/evcc/core/types"
 	"github.com/evcc-io/evcc/util"
 	"github.com/evcc-io/evcc/util/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
-func TestPublishCycle(t *testing.T) {
-	ch := make(chan util.Param, 2)
-	site := &Site{log: util.NewLogger("foo"), valueChan: ch}
+// cycleGolden is the cycle message of the contract with an external controller: topic <root>/site/cycle, one JSON
+// object. gridPower W, positive imports; batteryPower W, positive discharges; batterySoc % only when read in this
+// cycle; maxChargePower/maxDischargePower W, positive, summed over the batteries with a power setpoint as capped in
+// this cycle, left out when one is unknown.
+const cycleGolden = `{"cycle":1,"time":"2026-12-01T10:00:00Z","gridPower":1200,"batteryPower":-800,"batterySoc":55,"maxChargePower":5000,"maxDischargePower":4000}`
 
-	var state siteState
-	state.gridPower = 1200
-	site.publishCycle(state)
+func cycleSite(t *testing.T) (*Site, chan util.Param) {
+	t.Helper()
+
+	ctrl := gomock.NewController(t)
+	b := powerBatteryMock(ctrl)
+
+	ch := make(chan util.Param, 1)
+	site := powerSite(b.meter)
+	site.valueChan = ch
+
+	site.gridFresh, site.gridPower = true, 1200
+	site.batteryPowerFresh, site.batterySocFresh = true, true
+	site.battery.Power, site.battery.Soc = -800, 55
+	site.battery.Devices = []types.Measurement{limits(5000, 4000)}
+
+	return site, ch
+}
+
+var cycleTime = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+func TestCycleGolden(t *testing.T) {
+	site, ch := cycleSite(t)
+	site.publishCycle(cycleTime)
 
 	p := <-ch
 	require.Equal(t, keys.Cycle, p.Key)
+
 	c := p.Val.(cycleState)
-	assert.Equal(t, uint64(1), c.Cycle)
-	assert.Equal(t, 1200.0, c.GridPower)
-	assert.Nil(t, c.BatterySoc, "no battery")
-
-	// with battery: one message, counter increments
-	site.batteryMeters = []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, api.Meter(nil))}
-	state.battery.Power = -800
-	state.battery.Soc = 55
-	site.publishCycle(state)
-
-	c = (<-ch).Val.(cycleState)
-	assert.Equal(t, uint64(2), c.Cycle)
-
 	b, err := c.MarshalBytes()
 	require.NoError(t, err)
+	assert.JSONEq(t, cycleGolden, string(b))
 
-	var res map[string]any
-	require.NoError(t, json.Unmarshal(b, &res))
-	assert.Equal(t, 2.0, res["cycle"])
-	assert.Equal(t, 1200.0, res["gridPower"])
-	assert.Equal(t, -800.0, res["batteryPower"])
-	assert.Equal(t, 55.0, res["batterySoc"])
-
-	// single message for MQTT
+	// one MQTT message
 	var _ api.BytesMarshaler = c
+}
+
+func TestCycleIncomplete(t *testing.T) {
+	// grid or battery power not read in this cycle: no message
+	for _, tc := range []func(*Site){
+		func(s *Site) { s.gridFresh = false },
+		func(s *Site) { s.batteryPowerFresh = false },
+	} {
+		site, ch := cycleSite(t)
+		tc(site)
+		site.publishCycle(cycleTime)
+		assert.Empty(t, ch)
+		assert.Zero(t, site.cycle, "counter unchanged")
+	}
+
+	// soc not read: message without soc, never 0 or the last value
+	site, ch := cycleSite(t)
+	site.batterySocFresh = false
+	site.publishCycle(cycleTime)
+	c := (<-ch).Val.(cycleState)
+	assert.Nil(t, c.BatterySoc)
+
+	// a battery's limit unknown: both limits left out
+	site, ch = cycleSite(t)
+	site.battery.Devices = []types.Measurement{{MaxChargePower: new(5000.0)}}
+	site.publishCycle(cycleTime)
+	c = (<-ch).Val.(cycleState)
+	assert.Nil(t, c.MaxChargePower)
+	assert.Nil(t, c.MaxDischargePower)
+}
+
+// TestCycleBatteryReadFailed guards that a failed battery power read, which the measurement shows as 0 W, suppresses
+// the message, and a failed soc read leaves the soc out
+func TestCycleBatteryReadFailed(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	meter := api.NewMockMeter(ctrl)
+	soc := api.NewMockBattery(ctrl)
+
+	site := &Site{
+		log: util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, api.Meter(&struct {
+			api.Meter
+			api.Battery
+		}{meter, soc}))},
+	}
+	site.gridFresh = true
+
+	meter.EXPECT().CurrentPower().Return(0.0, errors.New("timeout")).AnyTimes()
+	soc.EXPECT().Soc().Return(50.0, nil).Times(1)
+	site.updateBatteryMeters()
+
+	_, ok := site.cycleMessage(cycleTime)
+	assert.False(t, ok, "battery power not read")
+
+	ctrl = gomock.NewController(t)
+	meter = api.NewMockMeter(ctrl)
+	soc = api.NewMockBattery(ctrl)
+	site.batteryMeters = []config.Device[api.Meter]{config.NewStaticDevice(config.Named{Name: "bat"}, api.Meter(&struct {
+		api.Meter
+		api.Battery
+	}{meter, soc}))}
+
+	meter.EXPECT().CurrentPower().Return(-500.0, nil).AnyTimes()
+	soc.EXPECT().Soc().Return(0.0, errors.New("timeout")).Times(1)
+	site.updateBatteryMeters()
+
+	c, ok := site.cycleMessage(cycleTime)
+	require.True(t, ok)
+	assert.Equal(t, -500.0, c.BatteryPower)
+	assert.Nil(t, c.BatterySoc, "soc not read")
 }

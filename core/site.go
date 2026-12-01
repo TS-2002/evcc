@@ -130,6 +130,7 @@ type Site struct {
 	batteryPowerExcluded      map[string]bool // batteries whose device timeout is too short for the interval
 	batteryPowerApplied       batteryPowerCap // setpoint of this cycle as requested and applied
 	batteryGridChargeApplied  map[string]bool // device grid charging last written per battery meter
+	batteryGridChargeFailed   map[string]bool // device grid charging write failed in the last attempt
 	cycle                     uint64          // control cycles completed
 
 	guard          *guard.Guard             // fast guard of the root circuit beside the control cycle
@@ -409,16 +410,19 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 	site.configureGuards()
 
 	// revert battery mode and power setpoint on shutdown
-	shutdown.Register(func() {
-		site.updateBatteryGridCharge(false)
-		if mode := site.GetBatteryMode(); batteryModeModified(mode) || !site.batteryPowerReleased {
-			if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
-				site.log.ERROR.Println("battery mode:", err)
-			}
-		}
-	})
+	shutdown.Register(site.releaseBatteriesOnShutdown)
 
 	return nil
+}
+
+// releaseBatteriesOnShutdown disables the device grid charging and hands a held mode or setpoint back to normal
+func (site *Site) releaseBatteriesOnShutdown() {
+	site.updateBatteryGridCharge(false)
+	if mode := site.GetBatteryMode(); batteryModeModified(mode) || !site.batteryPowerReleased {
+		if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
+			site.log.ERROR.Println("battery mode:", err)
+		}
+	}
 }
 
 // restoreBatteryGridSwitches restores the grid charge and discharge switches, off when never set
@@ -1702,6 +1706,7 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 	}
 
 	site.checkBatteryTimeouts(interval)
+	site.checkGridMeterPowerControl()
 	site.runGuard(stopC)
 
 	loadpointChan := make(chan updater)

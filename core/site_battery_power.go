@@ -2,12 +2,14 @@ package core
 
 import (
 	"math"
+	"strings"
 	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/types"
 	"github.com/evcc-io/evcc/util/config"
 	"github.com/samber/lo"
+	"github.com/spf13/cast"
 )
 
 // batteryPowerExternalTimeout ends an external power setpoint that is not set again, like the external battery mode
@@ -52,6 +54,32 @@ func (site *Site) checkBatteryTimeouts(interval time.Duration) {
 	}
 
 	site.batteryPowerReleased = !site.hasBatteryPowerControl()
+}
+
+// checkGridMeterPowerControl warns about the batteries under power control that share their template with the grid
+// meter while the grid meter is configured without batterypowercontrol: its not available marker then reads as 0 W
+// and counts as read in the cap
+func (site *Site) checkGridMeterPowerControl() []string {
+	if site.gridMeter == nil {
+		return nil
+	}
+
+	grid := site.gridMeter.Config()
+	if grid.Type != "template" || cast.ToBool(grid.Property("batterypowercontrol")) {
+		return nil
+	}
+
+	var res []string
+	for _, dev := range site.batteryMeters {
+		bat := dev.Config()
+		if site.batteryPowerControl(dev) && bat.Type == "template" &&
+			strings.EqualFold(cast.ToString(bat.Property("template")), cast.ToString(grid.Property("template"))) {
+			site.log.WARN.Printf("battery %s: power setpoint without batterypowercontrol on the grid meter of the same template, set it there too", deviceTitleOrName(dev))
+			res = append(res, bat.Name)
+		}
+	}
+
+	return res
 }
 
 // updateBatteryPower applies the external power setpoint and reports whether it holds. Without one, after expiry,
@@ -116,11 +144,25 @@ func (site *Site) updateBatteryGridCharge(enable bool) {
 		}
 		site.Unlock()
 
+		// a lasting write error is logged once, its end too
+		site.Lock()
+		failed := site.batteryGridChargeFailed[name]
+		if site.batteryGridChargeFailed == nil {
+			site.batteryGridChargeFailed = make(map[string]bool)
+		}
+		site.batteryGridChargeFailed[name] = err != nil
+		site.Unlock()
+
 		if err != nil {
-			site.log.ERROR.Printf("battery %s: grid charge: %v", deviceTitleOrName(dev), err)
+			if !failed {
+				site.log.ERROR.Printf("battery %s: grid charge: %v", deviceTitleOrName(dev), err)
+			}
 			continue
 		}
 
+		if failed {
+			site.log.INFO.Printf("battery %s: grid charge written again", deviceTitleOrName(dev))
+		}
 		site.log.DEBUG.Printf("battery %s: grid charge %t", deviceTitleOrName(dev), val)
 	}
 }
@@ -239,12 +281,22 @@ func (site *Site) setBatteryPowerApplied(c batteryPowerCap) {
 	site.batteryPowerApplied = c
 	site.Unlock()
 
-	if c.reason != prev {
-		if c.reason != "" {
-			site.log.DEBUG.Printf("battery power: setpoint %.0fW capped at %.0fW (%s)", *c.requested, *c.effective, c.reason)
-		} else if prev != "" {
-			site.log.DEBUG.Println("battery power: setpoint no longer capped")
-		}
+	if c.reason == prev {
+		return
+	}
+
+	// without measurement there is no cycle message, the log is the only report
+	switch {
+	case c.reason == batteryCapNoMeasurement:
+		site.log.WARN.Printf("battery power: grid or battery power not read, setpoint %.0fW capped at %.0fW", *c.requested, *c.effective)
+	case prev == batteryCapNoMeasurement:
+		site.log.WARN.Println("battery power: grid and battery power read again")
+	}
+
+	if c.reason != "" && c.reason != batteryCapNoMeasurement {
+		site.log.DEBUG.Printf("battery power: setpoint %.0fW capped at %.0fW (%s)", *c.requested, *c.effective, c.reason)
+	} else if c.reason == "" {
+		site.log.DEBUG.Println("battery power: setpoint no longer capped")
 	}
 }
 

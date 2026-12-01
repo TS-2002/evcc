@@ -491,3 +491,98 @@ func TestBatteryGridChargeSetpointOnly(t *testing.T) {
 
 	assert.ErrorIs(t, powerSite().SetBatteryGridCharge(true), ErrBatteryControlNotAvailable)
 }
+
+// TestBatteryGridChargeShutdown guards that shutdown disables the device grid charging and hands the battery back
+func TestBatteryGridChargeShutdown(t *testing.T) {
+	cleanSwitchSettings(t)
+	ctrl := gomock.NewController(t)
+	b := gridChargeBatteryMock(ctrl)
+
+	site := powerSite(b.meter)
+	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteriesFresh = []bool{true}
+	site.gridFresh = true
+	site.batteryPowerReleased = true
+
+	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
+	b.grid.EXPECT().SetBatteryGridCharge(true).Times(1)
+	b.power.EXPECT().SetBatteryPower(-1000.0).Times(1)
+	assert.True(t, site.updateBatteryPower())
+
+	gomock.InOrder(
+		b.grid.EXPECT().SetBatteryGridCharge(false).Times(1),
+		b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1),
+	)
+	site.releaseBatteriesOnShutdown()
+}
+
+// TestBatteryGridChargeExcluded guards that a battery excluded from the power setpoint gets its grid charging disabled
+func TestBatteryGridChargeExcluded(t *testing.T) {
+	cleanSwitchSettings(t)
+	ctrl := gomock.NewController(t)
+	b := gridChargeBatteryMock(ctrl)
+
+	refresher := api.NewMockBatteryRefresher(ctrl)
+	refresher.EXPECT().BatteryTimeout().Return(time.Minute).AnyTimes()
+	refresher.EXPECT().RefreshBattery().AnyTimes()
+
+	meter := &struct {
+		api.Meter
+		api.BatteryController
+		api.BatteryPowerController
+		api.BatteryGridChargeController
+		api.BatteryRefresher
+	}{
+		BatteryController:           b.mode,
+		BatteryPowerController:      b.power,
+		BatteryGridChargeController: b.grid,
+		BatteryRefresher:            refresher,
+	}
+
+	site := powerSite(meter)
+	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteriesFresh = []bool{true}
+	site.gridFresh = true
+	site.checkBatteryTimeouts(10 * time.Second)
+	site.batteryPowerReleased = true
+
+	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
+	b.grid.EXPECT().SetBatteryGridCharge(true).Times(1)
+	b.power.EXPECT().SetBatteryPower(-1000.0).Times(1)
+	assert.True(t, site.updateBatteryPower())
+
+	// excluded, the device timeout too short for the interval: no setpoint for it, grid charging off once
+	site.checkBatteryTimeouts(time.Minute)
+	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
+	site.updateBatteryPower()
+	site.updateBatteryPower()
+}
+
+// TestCheckGridMeterPowerControl guards the warning about a grid meter of the same template without the setpoint's
+// not available handling
+func TestCheckGridMeterPowerControl(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	b := powerBatteryMock(ctrl)
+
+	for _, tc := range []struct {
+		grid config.Named
+		warn bool
+	}{
+		{config.Named{Name: "grid", Type: "template", Other: map[string]any{"template": "huawei-sun2000-hybrid"}}, true},
+		{config.Named{Name: "grid", Type: "template", Other: map[string]any{"template": "huawei-sun2000-hybrid", "batteryPowerControl": "true"}}, false},
+		{config.Named{Name: "grid", Type: "template", Other: map[string]any{"template": "other"}}, false},
+		{config.Named{Name: "grid", Type: "custom"}, false},
+	} {
+		site := &Site{log: util.NewLogger("foo")}
+		site.batteryMeters = []config.Device[api.Meter]{config.NewStaticDevice(config.Named{
+			Name: "a", Type: "template", Other: map[string]any{"template": "huawei-sun2000-hybrid", "batterypowercontrol": true},
+		}, b.meter)}
+		site.gridMeter = config.NewStaticDevice(tc.grid, api.Meter(nil))
+
+		if tc.warn {
+			assert.Equal(t, []string{"a"}, site.checkGridMeterPowerControl(), tc.grid)
+		} else {
+			assert.Empty(t, site.checkGridMeterPowerControl(), tc.grid)
+		}
+	}
+}

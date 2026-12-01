@@ -15,6 +15,7 @@ import (
 // by an old one or 0; a NaN marker of the device counts as not read where the template says so. The counter counts
 // sent messages only, the time tells how fresh one is. A site without grid meter never sends. The battery power
 // setpoint of this cycle is left out without one, its cap reason when not capped; the grid switches are always sent.
+// noMeasurement never reaches the message: without grid and battery power read there is none, the reason is logged.
 type cycleState struct {
 	Cycle             uint64    `json:"cycle"`
 	Time              time.Time `json:"time"`

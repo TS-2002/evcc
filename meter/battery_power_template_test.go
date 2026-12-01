@@ -2,6 +2,7 @@ package meter
 
 import (
 	"encoding/binary"
+	"maps"
 	"math"
 	"net"
 	"slices"
@@ -226,7 +227,8 @@ func TestSolarEdgePowerControl(t *testing.T) {
 	h.mu.Lock()
 	h.regs[0xE004] = 1
 	h.mu.Unlock()
-	require.Error(t, bpc.SetBatteryPower(1000))
+	err := bpc.SetBatteryPower(1000)
+	require.ErrorContains(t, err, "remote control is off")
 	assert.Empty(t, h.take())
 }
 
@@ -375,4 +377,84 @@ func TestVertoPowerControl(t *testing.T) {
 	s := read()
 	assert.Equal(t, uint16(0), s.mode)
 	assert.Equal(t, uint16(0), s.chaGri)
+}
+
+// TestPowerControlNaN guards that with the power setpoint a NaN marker of grid power, battery power and soc reads as
+// not available instead of 0, and as 0 without it
+func TestPowerControlNaN(t *testing.T) {
+	for _, tc := range []struct {
+		template string
+		usage    string
+		regs     map[uint16]uint16
+		read     func(api.Meter) error
+	}{
+		{"huawei-sun2000-hybrid", "grid", map[uint16]uint16{37113: 0x8000}, func(m api.Meter) error {
+			_, err := m.CurrentPower()
+			return err
+		}},
+		{"huawei-sun2000-hybrid", "battery", map[uint16]uint16{37765: 0x8000}, func(m api.Meter) error {
+			_, err := m.CurrentPower()
+			return err
+		}},
+		{"huawei-sun2000-hybrid", "battery", map[uint16]uint16{37760: 0xffff}, func(m api.Meter) error {
+			b, _ := api.Cap[api.Battery](m)
+			_, err := b.Soc()
+			return err
+		}},
+		{"solaredge-hybrid", "battery", map[uint16]uint16{0xE174: 0xffff, 0xE175: 0xff7f}, func(m api.Meter) error {
+			_, err := m.CurrentPower()
+			return err
+		}},
+		{"solaredge-hybrid", "battery", map[uint16]uint16{0xE184: 0xffff, 0xE185: 0xff7f}, func(m api.Meter) error {
+			b, _ := api.Cap[api.Battery](m)
+			_, err := b.Soc()
+			return err
+		}},
+	} {
+		for _, on := range []bool{true, false} {
+			_, port := startRegServer(t, maps.Clone(tc.regs))
+
+			m, err := NewFromConfig(t.Context(), "template", map[string]any{
+				"template":            tc.template,
+				"usage":               tc.usage,
+				"modbus":              "tcpip",
+				"host":                "127.0.0.1",
+				"port":                port,
+				"id":                  1,
+				"maxchargepower":      4000,
+				"maxdischargepower":   4500,
+				"batterypowercontrol": on,
+			})
+			require.NoError(t, err)
+
+			err = tc.read(m)
+			if on {
+				assert.ErrorIs(t, err, api.ErrNotAvailable, "%s %s %v", tc.template, tc.usage, tc.regs)
+			} else {
+				assert.NoError(t, err, "%s %s %v: NaN reads as 0 as before", tc.template, tc.usage, tc.regs)
+			}
+		}
+	}
+}
+
+// TestVertoNormalWithoutPowerControl guards that normal leaves ChaGriSet alone without the power setpoint
+func TestVertoNormalWithoutPowerControl(t *testing.T) {
+	h, port, _, base := vertoServer(t)
+
+	m, err := NewFromConfig(t.Context(), "template", map[string]any{
+		"template": "fronius-vertoplus",
+		"usage":    "battery",
+		"modbus":   "tcpip",
+		"host":     "127.0.0.1",
+		"port":     port,
+		"id":       1,
+	})
+	require.NoError(t, err)
+
+	bc, ok := api.Cap[api.BatteryController](m)
+	require.True(t, ok)
+	h.take()
+
+	require.NoError(t, bc.SetBatteryMode(api.BatteryNormal))
+	assert.NotContains(t, addrs(h.take()), base+15, "ChaGriSet")
 }

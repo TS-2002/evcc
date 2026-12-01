@@ -238,6 +238,9 @@ render: |
       type: holding
       decode: float32nans
     scale: -1
+    {{- if .batterypowercontrol }}
+    nan: false # not read, not 0 W or 0 %
+    {{- end }}
   soc:
     source: modbus
     {{- include "modbus" . | indent 2 }}
@@ -245,6 +248,9 @@ render: |
       address: 0xE184 # Battery 1 State of Energy (SOE)
       type: holding
       decode: float32nans
+    {{- if .batterypowercontrol }}
+    nan: false # not read, not 0 W or 0 %
+    {{- end }}
   energy:
     source: modbus
     {{- include "modbus" . | indent 2 }}
@@ -582,21 +588,11 @@ render: |
                 address: 0xE004 # StorageConf_CtrlMode
                 type: holding
                 decode: uint16
-        out:
-          - name: remote
-            type: int
-            config:
-              source: ifelse
-              if:
-                source: sleep
-                duration: 0s
-              else:
-                source: error
-                error: ErrNotAvailable
         script: |
-          remote := 0
-          if ctrl == 4 { remote = 1 }
-          remote
+          if ctrl != 4 {
+            panic("remote control is off on the inverter: StorageConf_CtrlMode (0xE004) must be 4")
+          }
+          0
       - source: const
         value: 7 # Maximize self-consumption
         set:

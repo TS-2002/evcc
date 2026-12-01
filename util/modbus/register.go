@@ -80,6 +80,15 @@ func (r Register) FuncCode() (uint8, error) {
 }
 
 func (r Register) DecodeFunc() (func([]byte) float64, error) {
+	return r.decodeFunc(0)
+}
+
+// DecodeFuncNaN is DecodeFunc that decodes the NaN markers of the *nan encodings as NaN instead of 0
+func (r Register) DecodeFuncNaN() (func([]byte) float64, error) {
+	return r.decodeFunc(math.NaN())
+}
+
+func (r Register) decodeFunc(nan float64) (func([]byte) float64, error) {
 	switch strings.ToLower(r.encoding()) {
 	// 8 bit (coil)
 	case "bool8":
@@ -89,11 +98,11 @@ func (r Register) DecodeFunc() (func([]byte) float64, error) {
 	case "int16":
 		return asFloat64(encoding.Int16), nil
 	case "int16nan":
-		return decodeNaN16(asFloat64(encoding.Int16), 1<<15, 1<<15-1), nil
+		return decodeNaN16(nan, asFloat64(encoding.Int16), 1<<15, 1<<15-1), nil
 	case "uint16":
 		return asFloat64(encoding.Uint16), nil
 	case "uint16nan":
-		return decodeNaN16(asFloat64(encoding.Uint16), 1<<16-1), nil
+		return decodeNaN16(nan, asFloat64(encoding.Uint16), 1<<16-1), nil
 	case "bool16":
 		mask, err := DecodeMask(r.BitMask)
 		if err != nil {
@@ -105,7 +114,7 @@ func (r Register) DecodeFunc() (func([]byte) float64, error) {
 	case "int32":
 		return asFloat64(encoding.Int32), nil
 	case "int32nan":
-		return decodeNaN32(asFloat64(encoding.Int32), 1<<31, 1<<31-1), nil
+		return decodeNaN32(nan, asFloat64(encoding.Int32), 1<<31, 1<<31-1), nil
 	case "int32s":
 		return asFloat64(encoding.Int32LswFirst), nil
 	case "uint32":
@@ -113,13 +122,13 @@ func (r Register) DecodeFunc() (func([]byte) float64, error) {
 	case "uint32s":
 		return asFloat64(encoding.Uint32LswFirst), nil
 	case "uint32nan":
-		return decodeNaN32(asFloat64(encoding.Uint32), 1<<32-1), nil
+		return decodeNaN32(nan, asFloat64(encoding.Uint32), 1<<32-1), nil
 	case "float32", "ieee754":
 		return asFloat64(encoding.Float32), nil
 	case "float32s", "ieee754s":
 		return asFloat64(encoding.Float32LswFirst), nil
 	case "float32nans":
-		return decodeNaN32(asFloat64(encoding.Float32LswFirst), 0xffffff7f), nil
+		return decodeNaN32(nan, asFloat64(encoding.Float32LswFirst), 0xffffff7f), nil
 
 	// 64 bit
 	case "int64":
@@ -129,9 +138,9 @@ func (r Register) DecodeFunc() (func([]byte) float64, error) {
 	case "uint64s":
 		return asFloat64(uint64LswFirst), nil
 	case "uint64snan":
-		return decodeNaN64(asFloat64(uint64LswFirst), 1<<64-1), nil
+		return decodeNaN64(nan, asFloat64(uint64LswFirst), 1<<64-1), nil
 	case "uint64nan":
-		return decodeNaN64(asFloat64(encoding.Uint64), 1<<64-1), nil
+		return decodeNaN64(nan, asFloat64(encoding.Uint64), 1<<64-1), nil
 	case "float64":
 		return encoding.Float64, nil
 

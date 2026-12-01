@@ -412,8 +412,8 @@ params:
       en: Power setpoint
       de: Leistungsvorgabe
     help:
-      en: evcc sets the battery power in W, measured at the battery. Requires maxchargepower and maxdischargepower. When evcc stops renewing the setpoint, the device returns to its own control after about a minute.
-      de: evcc gibt die Batterieleistung in W vor, gemessen an der Batterie. Erfordert maxchargepower und maxdischargepower. Erneuert evcc die Vorgabe nicht mehr, regelt das Gerät nach etwa einer Minute wieder selbst.
+      en: evcc sets the battery power in W, measured at the battery. Requires maxchargepower and maxdischargepower. When evcc stops renewing the setpoint, the device returns to its own control after about a minute. Values the device marks as not available count as not read instead of 0.
+      de: evcc gibt die Batterieleistung in W vor, gemessen an der Batterie. Erfordert maxchargepower und maxdischargepower. Erneuert evcc die Vorgabe nicht mehr, regelt das Gerät nach etwa einer Minute wieder selbst. Werte, die das Gerät als nicht verfügbar markiert, gelten dann als nicht gelesen statt als 0.
     default: false
     advanced: true
   - name: maxchargerate

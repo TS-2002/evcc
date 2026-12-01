@@ -73,6 +73,7 @@ params:
   - name: maxsoc
     service: modbus/read?address=47081&type=holding&encoding=uint16&scale=0.1&{modbus}
   - name: batterypowercontrol
+    usages: ["battery", "grid"]
 render: |
   type: custom
   {{- if eq .usage "grid" }}
@@ -88,6 +89,9 @@ render: |
       register: 37101
       count: 37
     scale: -1
+    {{- if .batterypowercontrol }}
+    nan: false # not read, not 0 W or 0 %
+    {{- end }}
   energy:
     source: modbus
     {{- include "modbus" . | indent 2 }}
@@ -236,6 +240,9 @@ render: |
       register: 37760
       count: 24
     scale: -1
+    {{- if .batterypowercontrol }}
+    nan: false # not read, not 0 W or 0 %
+    {{- end }}
   energy:
     source: modbus
     {{- include "modbus" . | indent 2 }}
@@ -269,6 +276,9 @@ render: |
       register: 37760
       count: 24
     scale: 0.1
+    {{- if .batterypowercontrol }}
+    nan: false # not read, not 0 W or 0 %
+    {{- end }}
   dim:
     source: ifelse
     if:

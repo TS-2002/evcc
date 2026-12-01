@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/grid-x/modbus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,4 +117,33 @@ func TestDecoding(t *testing.T) {
 		require.NoError(t, err, tc)
 		require.Equal(t, tc.out, fun(tc.in), tc)
 	}
+}
+
+func TestDecodeFuncNaN(t *testing.T) {
+	for _, tc := range []struct {
+		enc string
+		b   []byte
+	}{
+		{"int16nan", []byte{0x80, 0x00}},
+		{"uint16nan", []byte{0xff, 0xff}},
+		{"int32nan", []byte{0x80, 0x00, 0x00, 0x00}},
+		{"uint32nan", []byte{0xff, 0xff, 0xff, 0xff}},
+		{"float32nans", []byte{0xff, 0xff, 0xff, 0x7f}},
+		{"uint64nan", []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+	} {
+		r := Register{Decode: tc.enc}
+
+		f, err := r.DecodeFunc()
+		require.NoError(t, err)
+		assert.Equal(t, 0.0, f(tc.b), tc.enc)
+
+		f, err = r.DecodeFuncNaN()
+		require.NoError(t, err)
+		assert.True(t, math.IsNaN(f(tc.b)), tc.enc)
+	}
+
+	// other values decode alike
+	f, err := Register{Decode: "int32nan"}.DecodeFuncNaN()
+	require.NoError(t, err)
+	assert.Equal(t, -2.0, f([]byte{0xff, 0xff, 0xff, 0xfe}))
 }

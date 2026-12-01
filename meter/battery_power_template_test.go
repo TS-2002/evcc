@@ -2,11 +2,11 @@ package meter
 
 import (
 	"encoding/binary"
-	"github.com/benbjohnson/clock"
 	"maps"
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,9 +16,12 @@ import (
 	"github.com/andig/gosunspec/models/model124"
 	"github.com/andig/gosunspec/models/model160"
 	"github.com/andig/mbserver"
+	"github.com/benbjohnson/clock"
 	"github.com/evcc-io/evcc/api"
+	"github.com/evcc-io/evcc/util/templates"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v4"
 )
 
 // regWrite is one register write: start address and values
@@ -546,4 +549,45 @@ func TestVertoNormalWithoutPowerControl(t *testing.T) {
 	// the charge mode enables grid charging itself, as before
 	require.NoError(t, bc.SetBatteryMode(api.BatteryCharge))
 	assert.Contains(t, addrs(h.take()), base+15, "ChaGriSet")
+}
+
+// TestPowerControlWatchdogWithoutLimits guards that the mode watchdog stays whenever the setpoint is not rendered:
+// batterypowercontrol without maxchargepower and maxdischargepower leaves the forced modes to it as before
+func TestPowerControlWatchdogWithoutLimits(t *testing.T) {
+	for _, template := range []string{"huawei-sun2000-hybrid", "solaredge-hybrid"} {
+		for _, tc := range []struct {
+			limits   bool
+			watchdog bool
+		}{
+			{false, true},
+			{true, false},
+		} {
+			cfg := map[string]any{
+				"template":            template,
+				"usage":               "battery",
+				"modbus":              "tcpip",
+				"host":                "127.0.0.1",
+				"port":                502,
+				"id":                  1,
+				"batterypowercontrol": true,
+			}
+			if tc.limits {
+				cfg["maxchargepower"], cfg["maxdischargepower"] = 4000, 4500
+			}
+
+			tmpl, err := templates.ByName(templates.Meter, template)
+			require.NoError(t, err)
+			b, _, err := tmpl.RenderResult(templates.Meter, templates.RenderModeInstance, cfg)
+			require.NoError(t, err)
+
+			var instance struct {
+				Other map[string]any `yaml:",inline"`
+			}
+			require.NoError(t, yaml.Unmarshal(b, &instance))
+
+			assert.Equal(t, tc.watchdog, strings.Contains(string(b), "source: watchdog"), "%s limits %v", template, tc.limits)
+			_, setpoint := instance.Other["batterypower"]
+			assert.Equal(t, tc.limits, setpoint, "%s limits %v", template, tc.limits)
+		}
+	}
 }

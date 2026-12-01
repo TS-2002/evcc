@@ -661,9 +661,10 @@ render: |
           source: error
           error: ErrNotAvailable
       # single watchdog wraps the ENTIRE 47100 lifecycle, not just case 3. With the power setpoint
-      # evcc's control cycle rewrites a forced mode instead (batterytimeout).
+      # evcc's control cycle rewrites a forced mode instead (batterytimeout), the watchdog stays
+      # whenever the setpoint is not rendered.
       -
-        {{- if not .batterypowercontrol }}
+        {{- if not (and .batterypowercontrol .maxchargepower .maxdischargepower) }}
         source: watchdog
         timeout: 60s # re-write every timeout/2
         reset: [1, 2, 4]

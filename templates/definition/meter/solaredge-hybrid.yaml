@@ -270,7 +270,7 @@ render: |
   # with the power setpoint evcc's control cycle rewrites a mode instead of the watchdog, the
   # inverter ends a command after 0xE00B (batterytimeout)
   batterymode:
-    {{- if not .batterypowercontrol }}
+    {{- if not (and .batterypowercontrol .maxchargepower .maxdischargepower) }}
     source: watchdog
     timeout: {{ .watchdog }}
     reset: 1 # reset watchdog on normal

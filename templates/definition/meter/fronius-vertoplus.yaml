@@ -24,6 +24,7 @@ params:
     deprecated: true # read from nameplate
   - name: maxchargerate
   - preset: battery-params
+  - name: powercontrol
 render: |
   type: custom
   # sunspec model 20x (int+sf)/ 21x (float) meter
@@ -332,5 +333,109 @@ render: |
             {{- include "modbus-connection" . | indent 10 }}
             id: 1
             value: 124:0:InWRte
+  {{- if and .powercontrol .maxchargepower .maxdischargepower }}
+  # power setpoint in W at the battery, positive discharges, as a rate in 0.01 % of WChaMax:
+  # discharging forces InWRte < 0 with the charge limit active, charging OutWRte < 0 with the
+  # discharge limit active, 0 W holds with both at 0. The rates come first, the mode last. The
+  # inverter returns to its own control InOutWRte_RvrtTms after the last write (batterytimeout),
+  # evcc rewrites the setpoint in its control cycle before.
+  batterypower:
+    source: sequence
+    set:
+    - source: const
+      value: 60 # s
+      set:
+        source: sunspec
+        {{- include "modbus-connection" . | indent 6 }}
+        id: 1
+        value: 124:0:InOutWRte_RvrtTms
+    - source: go # enum point, written as int
+      out:
+      - name: grid
+        type: int
+        config:
+          source: sunspec
+          {{- include "modbus-connection" . | indent 8 }}
+          id: 1
+          value: 124:0:ChaGriSet
+      script: |
+        1 // grid charging allowed, effective only while a charge is commanded
+    - source: go
+      in:
+      - name: wchamax
+        type: float
+        config:
+          source: cached
+          cache: 1h # rated max is static
+          value:
+            source: sunspec
+            {{- include "modbus-connection" . | indent 10 }}
+            id: 1
+            value: 124:0:WChaMax
+      out:
+      - name: rate
+        type: float
+        config:
+          source: sunspec
+          {{- include "modbus-connection" . | indent 8 }}
+          id: 1
+          value: 124:0:InWRte
+      script: |
+        rate := 0.0
+        if batteryPower > 0 {
+          rate = -batteryPower / wchamax * 100
+        }
+        if rate < -100 {
+          rate = -100
+        }
+        rate
+    - source: go
+      in:
+      - name: wchamax
+        type: float
+        config:
+          source: cached
+          cache: 1h # rated max is static
+          value:
+            source: sunspec
+            {{- include "modbus-connection" . | indent 10 }}
+            id: 1
+            value: 124:0:WChaMax
+      out:
+      - name: rate
+        type: float
+        config:
+          source: sunspec
+          {{- include "modbus-connection" . | indent 8 }}
+          id: 1
+          value: 124:0:OutWRte
+      script: |
+        rate := 0.0
+        if batteryPower < 0 {
+          rate = batteryPower / wchamax * 100
+        }
+        if rate < -100 {
+          rate = -100
+        }
+        rate
+    - source: go
+      out:
+      - name: mode
+        type: int
+        config:
+          source: sunspec
+          {{- include "modbus-connection" . | indent 8 }}
+          id: 1
+          value: 124:0:StorCtl_Mod
+      script: |
+        mode := 3 // both limits active: 0 W holds
+        if batteryPower > 0 {
+          mode = 1 // charge limit active
+        } else if batteryPower < 0 {
+          mode = 2 // discharge limit active
+        }
+        mode
+  batterytimeout: 60s # InOutWRte_RvrtTms
+  {{- end }}
   {{- include "battery-params" . }}
   {{- end }}

@@ -32,6 +32,7 @@ params:
     default: 5000
   - name: watchdog
     default: 60s
+  - name: powercontrol
   - name: timeout
     deprecated: true
 render: |
@@ -260,11 +261,15 @@ render: |
       type: holding
       decode: uint64snan
     scale: 0.001
+  # with the power setpoint evcc's control cycle rewrites a mode instead of the watchdog, the
+  # inverter ends a command after 0xE00B (batterytimeout)
   batterymode:
+    {{- if not .powercontrol }}
     source: watchdog
     timeout: {{ .watchdog }}
     reset: 1 # reset watchdog on normal
     set:
+    {{- end }}
       source: switch
       switch:
       - case: 1 # normal
@@ -554,5 +559,123 @@ render: |
               out := rated
               if limit < out { out = limit }
               out
+  {{- if and .powercontrol .maxchargepower .maxdischargepower }}
+  # power setpoint in W at the battery, positive discharges, made of a command mode and its limits:
+  # charging is mode 3 with the charge limit, discharging mode 4 with the discharge limit, 0 W is
+  # mode 7 with both limits at 0. The limits come first, the command mode last. Discharging is
+  # exact only while PV and the setpoint stay within the inverter's AC limit. Per the SolarEdge
+  # documentation the inverter falls back to the default mode (0xE00A) when no command arrives
+  # within the command timeout (0xE00B, batterytimeout); evcc rewrites the setpoint in its
+  # control cycle before. Requires StorageConf_CtrlMode (0xE004) = 4 "Remote".
+  batterypower:
+    source: sequence
+    set:
+      - source: const
+        value: 7 # Maximize self-consumption
+        set:
+          source: modbus
+          {{- include "modbus" . | indent 8 }}
+          register:
+            address: 0xE00A # StorageRemoteCtrl_DefaultMode
+            type: writesingle
+            encoding: uint16
+      - source: const
+        value: 60 # s
+        set:
+          source: modbus
+          {{- include "modbus" . | indent 8 }}
+          register:
+            address: 0xE00B # StorageRemoteCtrl_CommandTimeout
+            type: writemultiple
+            encoding: uint32s
+      - source: go
+        in:
+          - name: rated
+            type: float
+            config:
+              source: cached
+              cache: 1h # rated max is static
+              value:
+                source: modbus
+                {{- include "modbus" . | indent 14 }}
+                register:
+                  address: 0xE144 # Battery 1 Max Charge Continues Power (RO)
+                  type: holding
+                  decode: float32nans
+        out:
+          - name: limit
+            type: float
+            config:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 0xE00E # StorageRemoteCtrl_ChargeLimit
+                type: writemultiple
+                encoding: float32s
+        script: |
+          limit := float64({{ .maxchargepower }})
+          if rated < limit { limit = rated }
+          out := 0.0
+          if batteryPower < 0 {
+            out = -batteryPower
+            if out > limit { out = limit }
+          } else if batteryPower > 0 {
+            out = rated // unblock charging, as for discharge mode
+          }
+          out
+      - source: go
+        in:
+          - name: rated
+            type: float
+            config:
+              source: cached
+              cache: 1h # rated max is static
+              value:
+                source: modbus
+                {{- include "modbus" . | indent 14 }}
+                register:
+                  address: 0xE146 # Battery 1 Max Discharge Continues Power (RO)
+                  type: holding
+                  decode: float32nans
+        out:
+          - name: limit
+            type: float
+            config:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 0xE010 # StorageRemoteCtrl_DischargeLimit
+                type: writemultiple
+                encoding: float32s
+        script: |
+          limit := float64({{ .maxdischargepower }})
+          if rated < limit { limit = rated }
+          out := 0.0
+          if batteryPower > 0 {
+            out = batteryPower
+            if out > limit { out = limit }
+          }
+          out
+      - source: go
+        out:
+          - name: mode
+            type: int
+            config:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 0xE00D # StorageRemoteCtrl_CommandMode
+                type: writesingle
+                encoding: uint16
+        script: |
+          mode := 7 // Maximize self-consumption, with both limits at 0 the battery holds
+          if batteryPower > 0 {
+            mode = 4 // Maximize export: discharge with the discharge limit
+          } else if batteryPower < 0 {
+            mode = 3 // Charge from PV+AC with the charge limit
+          }
+          mode
+  batterytimeout: 60s # 0xE00B
+  {{- end }}
   {{- include "battery-params" . }}
   {{- end }}

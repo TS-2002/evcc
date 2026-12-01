@@ -1,0 +1,327 @@
+package meter
+
+import (
+	"encoding/binary"
+	"math"
+	"net"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	sunspec "github.com/andig/gosunspec"
+	"github.com/andig/gosunspec/memory"
+	"github.com/andig/gosunspec/models/model124"
+	"github.com/andig/gosunspec/models/model160"
+	"github.com/andig/mbserver"
+	"github.com/evcc-io/evcc/api"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// regWrite is one register write: start address and values
+type regWrite struct {
+	addr uint16
+	args []uint16
+}
+
+// regHandler serves holding registers from a map and records the writes
+type regHandler struct {
+	mbserver.RequestHandler
+	mu      sync.Mutex
+	regs    map[uint16]uint16
+	writes  []regWrite
+	onWrite func(regWrite)
+}
+
+func (h *regHandler) HandleHoldingRegisters(req *mbserver.HoldingRegistersRequest) ([]uint16, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if req.IsWrite {
+		w := regWrite{req.Addr, slices.Clone(req.Args)}
+		for i, v := range req.Args {
+			h.regs[req.Addr+uint16(i)] = v
+		}
+		h.writes = append(h.writes, w)
+		if h.onWrite != nil {
+			h.onWrite(w)
+		}
+		return req.Args, nil
+	}
+
+	res := make([]uint16, req.Quantity)
+	for i := range res {
+		res[i] = h.regs[req.Addr+uint16(i)]
+	}
+	return res, nil
+}
+
+// take returns and clears the recorded writes
+func (h *regHandler) take() []regWrite {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	res := h.writes
+	h.writes = nil
+	return res
+}
+
+// startRegServer serves the registers on a free local port. mbserver.Stop() races its accept goroutine, the server
+// is never stopped.
+func startRegServer(t *testing.T, regs map[uint16]uint16) (*regHandler, int) {
+	t.Helper()
+
+	h := &regHandler{RequestHandler: new(mbserver.DummyHandler), regs: regs}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	srv, err := mbserver.New(h)
+	require.NoError(t, err)
+	require.NoError(t, srv.Start(l))
+
+	return h, l.Addr().(*net.TCPAddr).Port
+}
+
+func float32sRegs(v float32) []uint16 {
+	b := math.Float32bits(v)
+	return []uint16{uint16(b), uint16(b >> 16)}
+}
+
+func addrs(writes []regWrite) []uint16 {
+	var res []uint16
+	for _, w := range writes {
+		res = append(res, w.addr)
+	}
+	return res
+}
+
+func written(writes []regWrite, addr uint16) []uint16 {
+	for _, w := range writes {
+		if w.addr == addr {
+			return w.args
+		}
+	}
+	return nil
+}
+
+func powerControlMeter(t *testing.T, template string, port int, extra map[string]any) api.Meter {
+	t.Helper()
+
+	cfg := map[string]any{
+		"template":          template,
+		"usage":             "battery",
+		"modbus":            "tcpip",
+		"host":              "127.0.0.1",
+		"port":              port,
+		"id":                1,
+		"maxchargepower":    4000,
+		"maxdischargepower": 4500,
+		"powercontrol":      true,
+	}
+	for k, v := range extra {
+		cfg[k] = v
+	}
+
+	m, err := NewFromConfig(t.Context(), "template", cfg)
+	require.NoError(t, err)
+
+	r, ok := api.Cap[api.BatteryRefresher](m)
+	require.True(t, ok, "refreshed by the control cycle")
+	require.Positive(t, r.BatteryTimeout())
+
+	return m
+}
+
+func TestHuaweiPowerControl(t *testing.T) {
+	h, port := startRegServer(t, map[uint16]uint16{
+		37047: 7000, // rated charge, uint32 low word
+		37049: 5000, // rated discharge
+	})
+
+	m := powerControlMeter(t, "huawei-sun2000-hybrid", port, nil)
+	r, _ := api.Cap[api.BatteryRefresher](m)
+	assert.Equal(t, time.Minute, r.BatteryTimeout(), "forced period")
+
+	bpc, ok := api.Cap[api.BatteryPowerController](m)
+	require.True(t, ok)
+	h.take()
+
+	// charge: grid charging enabled before the forced charge
+	require.NoError(t, bpc.SetBatteryPower(-3000))
+	w := h.take()
+	assert.Equal(t, []uint16{47247, 47249, 47083, 47246, 47087, 47100}, addrs(w))
+	assert.Equal(t, []uint16{0, 3000}, written(w, 47247))
+	assert.Equal(t, []uint16{0, 0}, written(w, 47249))
+	assert.Equal(t, []uint16{1}, written(w, 47083))
+	assert.Equal(t, []uint16{1}, written(w, 47087))
+	assert.Equal(t, []uint16{1}, written(w, 47100))
+
+	// discharge, clamped to maxdischargepower: grid charging untouched
+	require.NoError(t, bpc.SetBatteryPower(9000))
+	w = h.take()
+	assert.Equal(t, []uint16{47247, 47249, 47083, 47246, 47100}, addrs(w))
+	assert.Equal(t, []uint16{0, 4500}, written(w, 47249))
+	assert.Equal(t, []uint16{2}, written(w, 47100))
+
+	// 0 W holds: forced charge with 0 W
+	require.NoError(t, bpc.SetBatteryPower(0))
+	w = h.take()
+	assert.Equal(t, []uint16{0, 0}, written(w, 47247))
+	assert.Equal(t, []uint16{1}, written(w, 47100))
+	assert.Nil(t, written(w, 47087))
+
+	// the charge mode enables grid charging too
+	bc, ok := api.Cap[api.BatteryController](m)
+	require.True(t, ok)
+	require.NoError(t, bc.SetBatteryMode(api.BatteryCharge))
+	w = h.take()
+	assert.Less(t, slices.Index(addrs(w), 47087), slices.Index(addrs(w), 47100))
+}
+
+func TestSolarEdgePowerControl(t *testing.T) {
+	regs := map[uint16]uint16{}
+	for addr, v := range map[uint16]float32{0xE144: 5000, 0xE146: 5000} {
+		r := float32sRegs(v)
+		regs[addr], regs[addr+1] = r[0], r[1]
+	}
+	h, port := startRegServer(t, regs)
+
+	m := powerControlMeter(t, "solaredge-hybrid", port, nil)
+
+	bpc, ok := api.Cap[api.BatteryPowerController](m)
+	require.True(t, ok)
+	h.take()
+
+	// the limits first, the command mode last
+	require.NoError(t, bpc.SetBatteryPower(-2000))
+	w := h.take()
+	assert.Equal(t, []uint16{0xE00A, 0xE00B, 0xE00E, 0xE010, 0xE00D}, addrs(w))
+	assert.Equal(t, []uint16{7}, written(w, 0xE00A))
+	assert.Equal(t, []uint16{60, 0}, written(w, 0xE00B))
+	assert.Equal(t, float32sRegs(2000), written(w, 0xE00E))
+	assert.Equal(t, float32sRegs(0), written(w, 0xE010))
+	assert.Equal(t, []uint16{3}, written(w, 0xE00D))
+
+	// discharge, clamped to maxdischargepower; charging unblocked
+	require.NoError(t, bpc.SetBatteryPower(9000))
+	w = h.take()
+	assert.Equal(t, float32sRegs(5000), written(w, 0xE00E))
+	assert.Equal(t, float32sRegs(4500), written(w, 0xE010))
+	assert.Equal(t, []uint16{4}, written(w, 0xE00D))
+
+	// charge clamped to maxchargepower
+	require.NoError(t, bpc.SetBatteryPower(-9000))
+	w = h.take()
+	assert.Equal(t, float32sRegs(4000), written(w, 0xE00E))
+
+	// 0 W holds: self-consumption with both limits at 0
+	require.NoError(t, bpc.SetBatteryPower(0))
+	w = h.take()
+	assert.Equal(t, float32sRegs(0), written(w, 0xE00E))
+	assert.Equal(t, float32sRegs(0), written(w, 0xE010))
+	assert.Equal(t, []uint16{7}, written(w, 0xE00D))
+}
+
+func TestPowerControlOff(t *testing.T) {
+	for _, template := range []string{"huawei-sun2000-hybrid", "solaredge-hybrid", "fronius-vertoplus"} {
+		m, err := NewFromConfig(t.Context(), "template", map[string]any{
+			"template":          template,
+			"usage":             "battery",
+			"modbus":            "tcpip",
+			"host":              "127.0.0.1",
+			"port":              1, // never connected for the capability check
+			"id":                1,
+			"maxchargepower":    4000,
+			"maxdischargepower": 4500,
+		})
+		if err != nil {
+			continue // the sunspec template connects at creation
+		}
+
+		assert.False(t, api.HasCap[api.BatteryPowerController](m), template)
+		assert.False(t, api.HasCap[api.BatteryRefresher](m), template)
+	}
+}
+
+// sunspecRegs lays out a SunSpec device at 40000
+func sunspecRegs(slab []byte) map[uint16]uint16 {
+	res := make(map[uint16]uint16)
+	for i := 0; i+1 < len(slab); i += 2 {
+		res[40000+uint16(i/2)] = binary.BigEndian.Uint16(slab[i:])
+	}
+	return res
+}
+
+func TestVertoPowerControl(t *testing.T) {
+	slab, err := memory.NewSlabBuilder().
+		AddModel(model124.ModelID).
+		AddModel(model160.ModelID).AddRepeat(model160.ModelID).AddRepeat(model160.ModelID).AddRepeat(model160.ModelID).AddRepeat(model160.ModelID).AddRepeat(model160.ModelID).
+		Build()
+	require.NoError(t, err)
+
+	// WChaMax 18176 W, rates in 0.01 %
+	arr, err := memory.Open(slab)
+	require.NoError(t, err)
+	block := arr.Collect(sunspec.AllDevices)[0].MustModel(sunspec.ModelId(model124.ModelID)).MustBlock(0)
+	block.MustPoint(model124.WChaMax_SF).SetScaleFactor(0)
+	block.MustPoint(model124.InOutWRte_SF).SetScaleFactor(-2)
+	block.MustPoint(model124.WChaMax).SetUint16(18176)
+	require.NoError(t, block.Write(model124.WChaMax_SF, model124.InOutWRte_SF, model124.WChaMax))
+
+	h, port := startRegServer(t, sunspecRegs(slab))
+
+	// the device as written so far: mode and rates, read back after each write
+	type state struct {
+		mode    uint16
+		in, out int16
+		rvrt    uint16
+		chaGri  uint16
+	}
+	read := func() state {
+		h.mu.Lock()
+		raw := make([]byte, len(slab))
+		for i := 0; i+1 < len(raw); i += 2 {
+			binary.BigEndian.PutUint16(raw[i:], h.regs[40000+uint16(i/2)])
+		}
+		h.mu.Unlock()
+
+		arr, err := memory.Open(raw)
+		require.NoError(t, err)
+		b := arr.Collect(sunspec.AllDevices)[0].MustModel(sunspec.ModelId(model124.ModelID)).MustBlock(0)
+		require.NoError(t, b.Read())
+
+		return state{
+			mode:   uint16(b.MustPoint(model124.StorCtl_Mod).Bitfield16()),
+			in:     b.MustPoint(model124.InWRte).Int16(),
+			out:    b.MustPoint(model124.OutWRte).Int16(),
+			rvrt:   b.MustPoint(model124.InOutWRte_RvrtTms).Uint16(),
+			chaGri: uint16(b.MustPoint(model124.ChaGriSet).Enum16()),
+		}
+	}
+
+	m := powerControlMeter(t, "fronius-vertoplus", port, map[string]any{"maxchargepower": 17500, "maxdischargepower": 16700})
+
+	bpc, ok := api.Cap[api.BatteryPowerController](m)
+	require.True(t, ok)
+
+	for _, tc := range []struct {
+		power   float64
+		mode    uint16
+		in, out int16
+	}{
+		{1000, 1, -550, 0},   // 1000 W = 5.50 % of 18176 W, not 6 %
+		{-2000, 2, 0, -1100}, // charge 11.00 %
+		{0, 3, 0, 0},
+		{-20000, 2, 0, -10000}, // at most 100 %
+	} {
+		require.NoError(t, bpc.SetBatteryPower(tc.power))
+
+		s := read()
+		assert.Equal(t, tc.mode, s.mode, "%v W mode", tc.power)
+		assert.Equal(t, tc.in, s.in, "%v W InWRte", tc.power)
+		assert.Equal(t, tc.out, s.out, "%v W OutWRte", tc.power)
+		assert.Equal(t, uint16(60), s.rvrt, "revert timeout")
+		assert.Equal(t, uint16(1), s.chaGri, "grid charging allowed")
+	}
+}

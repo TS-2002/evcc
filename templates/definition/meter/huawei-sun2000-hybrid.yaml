@@ -387,18 +387,6 @@ render: |
                   out := rated
                   if limit < rated { out = limit }
                   out
-              {{- if not .forceaccharging }}
-              # grid charging is only enabled while charging from the grid, allowing standby
-              - source: const
-                value: 0 # Disable
-                set:
-                  source: modbus
-                  {{- include "modbus" . | indent 16 }}
-                  register:
-                    address: 47087 # Charge from grid
-                    type: writesingle
-                    encoding: uint16
-              {{- end }}
           - case: 2 # holddischarge
             set:
               source: sequence
@@ -804,7 +792,7 @@ render: |
             address: 47246 # Forcible charge/discharge setting mode
             type: writesingle
             encoding: uint16
-      # a charge setpoint enables grid charging before the forced mode, see batterymode charge
+      # only a charge setpoint enables grid charging, before the forced mode; it stays enabled, only dim disables it
       - source: go
         out:
           - name: value

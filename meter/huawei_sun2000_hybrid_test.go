@@ -94,9 +94,14 @@ func huaweiTestBattery(t *testing.T, forceACCharging bool) (api.Meter, *huaweiHa
 	return m, huaweiSrvH
 }
 
-// index returns the position of the first write of value to addr, -1 if missing
-func index(writes []huaweiWrite, addr, value uint16) int {
+// huaweiWriteIndex returns the position of the first write of value to addr, -1 if missing
+func huaweiWriteIndex(writes []huaweiWrite, addr, value uint16) int {
 	return slices.Index(writes, huaweiWrite{addr, value})
+}
+
+// huaweiWritesTo reports whether any write went to addr
+func huaweiWritesTo(writes []huaweiWrite, addr uint16) bool {
+	return slices.ContainsFunc(writes, func(w huaweiWrite) bool { return w.addr == addr })
 }
 
 func TestHuaweiSun2000HybridGridChargeMode(t *testing.T) {
@@ -110,48 +115,48 @@ func TestHuaweiSun2000HybridGridChargeMode(t *testing.T) {
 			require.NoError(t, bc.SetBatteryMode(api.BatteryCharge))
 			writes := h.take()
 
-			enable := index(writes, huaweiRegGridCharge, 1)
+			enable := huaweiWriteIndex(writes, huaweiRegGridCharge, 1)
 			require.NotEqual(t, -1, enable, "charge enables grid charging")
-			assert.Less(t, enable, index(writes, huaweiRegForceMode, 1), "grid charging enabled before the forced charge")
+			assert.Less(t, enable, huaweiWriteIndex(writes, huaweiRegForceMode, 1), "grid charging enabled before the forced charge")
 
 			require.NoError(t, bc.SetBatteryMode(api.BatteryNormal))
 			writes = h.take()
 
-			require.NotEqual(t, -1, index(writes, huaweiRegForceMode, 0), "normal stops the forced mode")
-			if force {
-				assert.Equal(t, -1, slices.IndexFunc(writes, func(w huaweiWrite) bool { return w.addr == huaweiRegGridCharge }), "normal keeps grid charging")
-			} else {
-				assert.NotEqual(t, -1, index(writes, huaweiRegGridCharge, 0), "normal disables grid charging")
-			}
+			require.NotEqual(t, -1, huaweiWriteIndex(writes, huaweiRegForceMode, 0), "normal stops the forced mode")
+			assert.False(t, huaweiWritesTo(writes, huaweiRegGridCharge), "normal leaves grid charging unchanged")
 		})
 	}
 }
 
 func TestHuaweiSun2000HybridGridChargePower(t *testing.T) {
-	m, h := huaweiTestBattery(t, false)
+	for _, force := range []bool{false, true} {
+		t.Run("forceaccharging "+strconv.FormatBool(force), func(t *testing.T) {
+			m, h := huaweiTestBattery(t, force)
 
-	bpc, ok := api.Cap[api.BatteryPowerController](m)
-	require.True(t, ok)
+			bpc, ok := api.Cap[api.BatteryPowerController](m)
+			require.True(t, ok)
 
-	for _, tc := range []struct {
-		power  float64
-		enable bool
-	}{
-		{-3000, true},
-		{0, false},
-		{2000, false},
-	} {
-		require.NoError(t, bpc.SetBatteryPower(tc.power))
-		writes := h.take()
+			for _, tc := range []struct {
+				power  float64
+				enable bool
+			}{
+				{-3000, true},
+				{0, false},
+				{2000, false},
+			} {
+				require.NoError(t, bpc.SetBatteryPower(tc.power))
+				writes := h.take()
 
-		enable := index(writes, huaweiRegGridCharge, 1)
-		if !tc.enable {
-			assert.Equal(t, -1, enable, "power %.0f", tc.power)
-			continue
-		}
+				if !tc.enable {
+					assert.False(t, huaweiWritesTo(writes, huaweiRegGridCharge), "power %.0f", tc.power)
+					continue
+				}
 
-		require.NotEqual(t, -1, enable, "power %.0f", tc.power)
-		mode := slices.IndexFunc(writes, func(w huaweiWrite) bool { return w.addr == huaweiRegForceMode })
-		assert.Less(t, enable, mode, "grid charging enabled before the forced mode")
+				enable := huaweiWriteIndex(writes, huaweiRegGridCharge, 1)
+				require.NotEqual(t, -1, enable, "power %.0f", tc.power)
+				mode := slices.IndexFunc(writes, func(w huaweiWrite) bool { return w.addr == huaweiRegForceMode })
+				assert.Less(t, enable, mode, "grid charging enabled before the forced mode")
+			}
+		})
 	}
 }

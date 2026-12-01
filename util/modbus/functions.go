@@ -84,34 +84,22 @@ func uint64LswFirst(b []byte) uint64 {
 		uint64(binary.BigEndian.Uint16(b[6:]))<<48
 }
 
-// decodeNaN16 decodes the NaN markers as res: 0, or NaN when the caller reports it as not available
-func decodeNaN16(res float64, f func(b []byte) float64, nan ...uint16) func(b []byte) float64 {
-	return func(b []byte) float64 {
-		u := binary.BigEndian.Uint16(b)
-		if slices.Contains(nan, u) {
-			return res
-		}
-		return f(b)
+// isNaN compares the raw register bytes, read as one big-endian value, against the sentinels
+func isNaN(b []byte, nan []uint64) bool {
+	if len(nan) == 0 || len(b) > 8 {
+		return false
 	}
+	var u uint64
+	for _, c := range b {
+		u = u<<8 | uint64(c)
+	}
+	return slices.Contains(nan, u)
 }
 
-// decodeNaN32 decodes the NaN markers as res: 0, or NaN when the caller reports it as not available
-func decodeNaN32(res float64, f func(b []byte) float64, nan ...uint32) func(b []byte) float64 {
+func decodeNaN(f func(b []byte) float64, nan []uint64) func(b []byte) float64 {
 	return func(b []byte) float64 {
-		u := binary.BigEndian.Uint32(b)
-		if slices.Contains(nan, u) {
-			return res
-		}
-		return f(b)
-	}
-}
-
-// decodeNaN64 decodes the NaN markers as res: 0, or NaN when the caller reports it as not available
-func decodeNaN64(res float64, f func(b []byte) float64, nan ...uint64) func(b []byte) float64 {
-	return func(b []byte) float64 {
-		u := binary.BigEndian.Uint64(b)
-		if slices.Contains(nan, u) {
-			return res
+		if isNaN(b, nan) {
+			return 0
 		}
 		return f(b)
 	}

@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/grid-x/modbus"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,6 +107,10 @@ func TestDecoding(t *testing.T) {
 		{Register{Decode: "float32s"}, []byte{0x61, 0x4e, 0x4b, 0x3c}, 12345678},
 		{Register{Decode: "float32s"}, []byte{0xff, 0x7f, 0xff, 0xff}, 0},    // NaN swapped
 		{Register{Decode: "float32nans"}, []byte{0xff, 0xff, 0xff, 0x7f}, 0}, // NaN
+		{Register{Decode: "int16nan"}, []byte{0x80, 0x00}, 0},
+		{Register{Decode: "int16nan"}, []byte{0xff, 0xfe}, -2},
+		{Register{Decode: "uint32nan"}, []byte{0xff, 0xff, 0xff, 0xff}, 0},
+		{Register{Decode: "uint64nan"}, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 0},
 		{Register{Decode: "uint64"}, []byte{0x00, 0x04, 0x00, 0x03, 0x00, 0x02, 0x00, 0x01}, 0x0004000300020001},
 		{Register{Decode: "uint64s"}, []byte{0x00, 0x04, 0x00, 0x03, 0x00, 0x02, 0x00, 0x01}, 0x0001000200030004},
 	}
@@ -119,31 +122,23 @@ func TestDecoding(t *testing.T) {
 	}
 }
 
-func TestDecodeFuncNaN(t *testing.T) {
-	for _, tc := range []struct {
-		enc string
-		b   []byte
+func TestIsNaN(t *testing.T) {
+	tc := []struct {
+		r   Register
+		in  []byte
+		nan bool
 	}{
-		{"int16nan", []byte{0x80, 0x00}},
-		{"uint16nan", []byte{0xff, 0xff}},
-		{"int32nan", []byte{0x80, 0x00, 0x00, 0x00}},
-		{"uint32nan", []byte{0xff, 0xff, 0xff, 0xff}},
-		{"float32nans", []byte{0xff, 0xff, 0xff, 0x7f}},
-		{"uint64nan", []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
-	} {
-		r := Register{Decode: tc.enc}
-
-		f, err := r.DecodeFunc()
-		require.NoError(t, err)
-		assert.Equal(t, 0.0, f(tc.b), tc.enc)
-
-		f, err = r.DecodeFuncNaN()
-		require.NoError(t, err)
-		assert.True(t, math.IsNaN(f(tc.b)), tc.enc)
+		{Register{Decode: "float32nans"}, []byte{0xff, 0xff, 0xff, 0x7f}, true},
+		{Register{Decode: "float32nans"}, []byte{0xaa, 0xaa, 0x42, 0x3a}, false}, // 46.67
+		{Register{Decode: "float32s"}, []byte{0xff, 0xff, 0xff, 0x7f}, false},    // no sentinel without nan encoding
+		{Register{Decode: "int16nan"}, []byte{0x7f, 0xff}, true},
+		{Register{Decode: "uint16nan"}, []byte{0xff, 0xff}, true},
+		{Register{Decode: "int32nan"}, []byte{0x80, 0x00, 0x00, 0x00}, true},
+		{Register{Decode: "uint32nan"}, []byte{0x00, 0x00, 0x00, 0x01}, false},
+		{Register{Decode: "uint64snan"}, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true},
 	}
 
-	// other values decode alike
-	f, err := Register{Decode: "int32nan"}.DecodeFuncNaN()
-	require.NoError(t, err)
-	assert.Equal(t, -2.0, f([]byte{0xff, 0xff, 0xff, 0xfe}))
+	for _, tc := range tc {
+		require.Equal(t, tc.nan, tc.r.IsNaN(tc.in), tc)
+	}
 }

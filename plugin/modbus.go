@@ -30,7 +30,8 @@ type Modbus struct {
 	reg   modbus.Register
 	block modbus.Block
 	scale float64
-	nan   bool // NaN markers of the *nan encodings read as 0, else as not available
+
+	notAvailable bool
 }
 
 func init() {
@@ -45,13 +46,17 @@ func NewModbusFromConfig(ctx context.Context, other map[string]any) (Plugin, err
 		Block           modbus.Block
 		Scale           float64
 		ConnectDelay    time.Duration
-		Nan             *bool // the *nan encodings report their NaN markers as 0, false reports them as not available
+		Nan             *bool // false reports the not-implemented sentinel of *nan encodings as missing instead of 0
 	}{
 		Scale: 1,
 	}
 
 	if err := util.DecodeOther(other, &cc); err != nil {
 		return nil, err
+	}
+
+	if cc.Nan != nil && !*cc.Nan && !cc.Register.HasNaN() {
+		return nil, errors.New("nan: false requires a *nan encoding")
 	}
 
 	modbus.Lock()
@@ -88,7 +93,8 @@ func NewModbusFromConfig(ctx context.Context, other map[string]any) (Plugin, err
 		reg:   cc.Register,
 		block: cc.Block,
 		scale: cc.Scale,
-		nan:   cc.Nan == nil || *cc.Nan,
+
+		notAvailable: cc.Nan != nil && !*cc.Nan,
 	}
 	return mb, nil
 }
@@ -144,12 +150,7 @@ func (m *Modbus) FloatGetter() (func() (f float64, err error), error) {
 		return nil, err
 	}
 
-	decodeFunc := m.reg.DecodeFunc
-	if !m.nan {
-		decodeFunc = m.reg.DecodeFuncNaN
-	}
-
-	decode, err := decodeFunc()
+	decode, err := m.reg.DecodeFunc()
 	if err != nil {
 		return nil, err
 	}
@@ -160,13 +161,15 @@ func (m *Modbus) FloatGetter() (func() (f float64, err error), error) {
 			return 0, fmt.Errorf("read failed: %w", err)
 		}
 
-		res := decode(bytes)
-		if !m.nan && math.IsNaN(res) {
-			return 0, api.ErrNotAvailable
-		}
-
-		return m.scale * res, nil
+		return m.value(decode, bytes)
 	}, nil
+}
+
+func (m *Modbus) value(decode func([]byte) float64, b []byte) (float64, error) {
+	if m.notAvailable && m.reg.IsNaN(b) {
+		return 0, api.ErrNotAvailable
+	}
+	return m.scale * decode(b), nil
 }
 
 var _ IntGetter = (*Modbus)(nil)

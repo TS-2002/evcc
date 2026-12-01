@@ -38,6 +38,7 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		BatteryMode           *plugin.Config // optional
 		BatteryModes          []string       // optional, modes supported by batteryMode if it cannot report them itself
 		BatteryPower          *plugin.Config // optional, power setpoint in W, positive discharges
+		BatteryGridCharge     *plugin.Config // optional, the device's own grid charging permission, with batteryPower
 		BatteryTimeout        time.Duration  // optional, the device ends a held mode or setpoint by itself after this long
 	}
 
@@ -141,7 +142,10 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 			}
 
 			// a power setpoint needs normal to hand control back, and a device fallback for when evcc stops
-			var setPower func(float64) error
+			var (
+				setPower      func(float64) error
+				setGridCharge func(bool) error
+			)
 			if cc.BatteryPower != nil {
 				if cc.BatteryTimeout <= 0 {
 					return nil, errors.New("battery power: requires batterytimeout")
@@ -152,12 +156,21 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 				if setPower, err = cc.BatteryPower.FloatSetter(ctx, "batteryPower"); err != nil {
 					return nil, fmt.Errorf("battery power: %w", err)
 				}
+				if setGridCharge, err = cc.BatteryGridCharge.BoolSetter(ctx, "batteryGridCharge"); err != nil {
+					return nil, fmt.Errorf("battery grid charge: %w", err)
+				}
+			} else if cc.BatteryGridCharge != nil {
+				return nil, errors.New("battery grid charge: requires batterypower")
 			}
 
 			ctrl := newBatteryControl(setMode, setPower, cc.BatteryTimeout)
+			ctrl.setGridCharge = setGridCharge
 			implement.Has(m, implement.BatteryController(implement.BatteryModes(modes...), ctrl.SetBatteryMode))
 			if setPower != nil {
 				implement.Has[api.BatteryPowerController](m, ctrl)
+			}
+			if setGridCharge != nil {
+				implement.Has[api.BatteryGridChargeController](m, ctrl)
 			}
 			if cc.BatteryTimeout > 0 {
 				implement.Has[api.BatteryRefresher](m, ctrl)
@@ -167,8 +180,8 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 			implement.Has(m, implement.BatteryController(batteryModesSocLimit, limitController))
 		}
 
-		if cc.BatteryMode == nil && (cc.BatteryPower != nil || cc.BatteryTimeout > 0) {
-			return nil, errors.New("battery power and timeout: require batterymode")
+		if cc.BatteryMode == nil && (cc.BatteryPower != nil || cc.BatteryGridCharge != nil || cc.BatteryTimeout > 0) {
+			return nil, errors.New("battery power, grid charge and timeout: require batterymode")
 		}
 
 		return m, nil

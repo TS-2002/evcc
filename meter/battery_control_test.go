@@ -134,6 +134,7 @@ func TestBatteryPowerConfig(t *testing.T) {
 			"batterymode":       js(`log = (typeof log === "undefined" ? "" : log) + "M" + batteryMode + ";"`),
 			"batterymodes":      []string{"normal", "holddischarge", "charge"},
 			"batterypower":      js(`log = (typeof log === "undefined" ? "" : log) + "P" + batteryPower + ";"`),
+			"batterygridcharge": js(`log = (typeof log === "undefined" ? "" : log) + "G" + batteryGridCharge + ";"`),
 			"batterytimeout":    "1m",
 		}
 	}
@@ -151,9 +152,14 @@ func TestBatteryPowerConfig(t *testing.T) {
 	bc, ok := api.Cap[api.BatteryController](m)
 	require.True(t, ok)
 
+	gc, ok := api.Cap[api.BatteryGridChargeController](m)
+	require.True(t, ok)
+
+	require.NoError(t, gc.SetBatteryGridCharge(true))
 	require.NoError(t, bpc.SetBatteryPower(1500))
 	require.NoError(t, bpc.SetBatteryPower(1500))
 	require.NoError(t, bc.SetBatteryMode(api.BatteryNormal))
+	require.NoError(t, gc.SetBatteryGridCharge(false))
 
 	var cc plugin.Config
 	require.NoError(t, util.DecodeOther(js("log"), &cc))
@@ -162,7 +168,14 @@ func TestBatteryPowerConfig(t *testing.T) {
 
 	log, err := logG()
 	require.NoError(t, err)
-	assert.Equal(t, "P1500;M1;", log)
+	assert.Equal(t, "Gtrue;P1500;M1;Gfalse;", log)
+
+	// optional
+	c := base()
+	delete(c, "batterygridcharge")
+	m, err = NewConfigurableFromConfig(ctx, c)
+	require.NoError(t, err)
+	assert.False(t, api.HasCap[api.BatteryGridChargeController](m))
 
 	for _, tc := range []struct {
 		name   string
@@ -171,6 +184,7 @@ func TestBatteryPowerConfig(t *testing.T) {
 		{"no timeout", func(c map[string]any) { delete(c, "batterytimeout") }},
 		{"no power limits", func(c map[string]any) { delete(c, "maxchargepower") }},
 		{"no mode", func(c map[string]any) { delete(c, "batterymode"); delete(c, "batterymodes") }},
+		{"grid charge without power", func(c map[string]any) { delete(c, "batterypower") }},
 	} {
 		c := base()
 		tc.modify(c)

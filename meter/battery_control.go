@@ -16,14 +16,19 @@ type batteryControl struct {
 	clock    clock.Clock
 	setMode  func(api.BatteryMode) error
 	setPower func(float64) error // nil without power setpoint
-	timeout  time.Duration       // the device ends a held mode or setpoint by itself after this long, 0 = never
+	// the device's grid charging permission, nil without; the control cycle writes it on change only
+	setGridCharge func(bool) error
+	timeout       time.Duration // the device ends a held mode or setpoint by itself after this long, 0 = never
 
 	mode    api.BatteryMode // last mode written, unknown = none or unknown device state
 	power   *float64        // last setpoint written, nil = none
 	written time.Time
 }
 
-var _ api.BatteryPowerController = (*batteryControl)(nil)
+var (
+	_ api.BatteryPowerController      = (*batteryControl)(nil)
+	_ api.BatteryGridChargeController = (*batteryControl)(nil)
+)
 
 func newBatteryControl(setMode func(api.BatteryMode) error, setPower func(float64) error, timeout time.Duration) *batteryControl {
 	return &batteryControl{
@@ -67,6 +72,14 @@ func (b *batteryControl) SetBatteryPower(power float64) error {
 
 	b.power, b.written = &power, b.clock.Now()
 	return nil
+}
+
+// SetBatteryGridCharge writes the device's grid charging permission
+func (b *batteryControl) SetBatteryGridCharge(enable bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.setGridCharge(enable)
 }
 
 // BatteryTimeout returns the device's own fallback

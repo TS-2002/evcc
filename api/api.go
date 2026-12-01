@@ -7,7 +7,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryPowerController,BatteryRefresher,BatterySocLimiter,Circuit,Dimmer,HEMS,Tariff
+//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryPowerController,BatteryGridChargeController,BatteryRefresher,BatterySocLimiter,Circuit,Dimmer,HEMS,Tariff
 
 // Meter provides total active power in W
 type Meter interface {
@@ -94,6 +94,12 @@ type BatteryController interface {
 // control back to the device.
 type BatteryPowerController interface {
 	SetBatteryPower(power float64) error
+}
+
+// BatteryGridChargeController optionally enables the device's own permission to charge the home battery from the
+// grid. It is enabled only while a power setpoint holds and grid charging is allowed for the site.
+type BatteryGridChargeController interface {
+	SetBatteryGridCharge(enable bool) error
 }
 
 // BatteryRefresher optionally rewrites the held battery mode or power setpoint before the device's own fallback ends

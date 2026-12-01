@@ -384,10 +384,10 @@ func TestBatteryGridChargeDevice(t *testing.T) {
 	site.gridFresh, site.gridPower = true, 0
 	site.checkBatteryTimeouts(10 * time.Second)
 
-	// startup: disabled once, then back to normal
+	// startup: back to normal, then disabled once
 	gomock.InOrder(
-		b.grid.EXPECT().SetBatteryGridCharge(false).Times(1),
 		b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1),
+		b.grid.EXPECT().SetBatteryGridCharge(false).Times(1),
 	)
 	assert.False(t, site.updateBatteryPower())
 	assert.False(t, site.updateBatteryPower())
@@ -510,8 +510,8 @@ func TestBatteryGridChargeShutdown(t *testing.T) {
 	assert.True(t, site.updateBatteryPower())
 
 	gomock.InOrder(
-		b.grid.EXPECT().SetBatteryGridCharge(false).Times(1),
 		b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1),
+		b.grid.EXPECT().SetBatteryGridCharge(false).Times(1),
 	)
 	site.releaseBatteriesOnShutdown()
 }
@@ -585,4 +585,33 @@ func TestCheckGridMeterPowerControl(t *testing.T) {
 			assert.Empty(t, site.checkGridMeterPowerControl(), tc.grid)
 		}
 	}
+}
+
+// TestBatteryGridChargeAfterMode guards that a battery mode written by evcc makes the device grid charging unknown:
+// the next cycle writes it once again, nothing is written while no mode is
+func TestBatteryGridChargeAfterMode(t *testing.T) {
+	cleanSwitchSettings(t)
+	ctrl := gomock.NewController(t)
+	b := gridChargeBatteryMock(ctrl)
+
+	site := powerSite(b.meter)
+	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteryPowerReleased = true
+
+	// startup: disabled once
+	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
+	assert.False(t, site.updateBatteryPower())
+	assert.False(t, site.updateBatteryPower())
+
+	// a mode, such as charge, may set the device's grid charging by itself
+	b.mode.EXPECT().SetBatteryMode(api.BatteryCharge).Times(1)
+	require.NoError(t, site.applyBatteryMode(api.BatteryCharge))
+
+	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
+	assert.False(t, site.updateBatteryPower())
+	assert.False(t, site.updateBatteryPower())
+
+	// the same mode is not written again: nothing more
+	require.NoError(t, site.applyBatteryMode(api.BatteryCharge))
+	assert.False(t, site.updateBatteryPower())
 }

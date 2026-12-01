@@ -94,21 +94,31 @@ func (site *Site) updateBatteryPower() bool {
 	}
 	site.Unlock()
 
-	// the device's grid charging follows the switch only while the setpoint holds, before the setpoint is written
-	site.updateBatteryGridCharge(power != nil && site.GetBatteryGridCharge())
-
+	// the device's grid charging follows the switch only while the setpoint holds: enabled before the setpoint is
+	// written, disabled after the handback, whose mode write makes it unknown
 	if power == nil {
 		site.setBatteryPowerApplied(batteryPowerCap{})
 		if !site.batteryPowerReleased {
 			site.releaseBatteryPower()
 		}
+		site.updateBatteryGridCharge(false)
 		return false
 	}
+
+	site.updateBatteryGridCharge(site.GetBatteryGridCharge())
 
 	site.batteryPowerReleased = false
 	site.applyBatteryPower(*power)
 
 	return true
+}
+
+// forgetBatteryGridCharge marks the device grid charging unknown after a battery mode was written: a mode may set it
+// on some devices, the next cycle writes it again
+func (site *Site) forgetBatteryGridCharge(name string) {
+	site.Lock()
+	delete(site.batteryGridChargeApplied, name)
+	site.Unlock()
 }
 
 // updateBatteryGridCharge sets the grid charging of the batteries that have one, written on change only. Unknown at

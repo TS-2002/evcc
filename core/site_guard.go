@@ -162,6 +162,7 @@ func (site *Site) updateGuardInterventions() bool {
 		site.guardActive[name] = true
 		if fresh && iv.Normal() {
 			site.batteryModeApplied[name] = api.BatteryNormal
+			site.forgetBatteryGridCharge(name)
 		}
 	}
 

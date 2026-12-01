@@ -415,14 +415,14 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 	return nil
 }
 
-// releaseBatteriesOnShutdown disables the device grid charging and hands a held mode or setpoint back to normal
+// releaseBatteriesOnShutdown hands a held mode or setpoint back to normal and disables the device grid charging
 func (site *Site) releaseBatteriesOnShutdown() {
-	site.updateBatteryGridCharge(false)
 	if mode := site.GetBatteryMode(); batteryModeModified(mode) || !site.batteryPowerReleased {
 		if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
 			site.log.ERROR.Println("battery mode:", err)
 		}
 	}
+	site.updateBatteryGridCharge(false)
 }
 
 // restoreBatteryGridSwitches restores the grid charge and discharge switches, off when never set

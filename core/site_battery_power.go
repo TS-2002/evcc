@@ -497,8 +497,17 @@ func (site *Site) applyBatteryPower(total float64) {
 	}
 
 	requested := total
-	total, reason := capBatteryPower(total, charge, discharge, bal, site.GetBatteryGridCharge(), site.GetBatteryGridDischarge())
+	gridCharge, gridDischarge := site.GetBatteryGridCharge(), site.GetBatteryGridDischarge()
+	total, reason := capBatteryPower(total, charge, discharge, bal, gridCharge, gridDischarge)
 
+	// an uncapped setpoint that changed by less than the deadband keeps the last one if that was not capped and is
+	// not capped now either, unless either is 0 or they differ in direction
+	if prev := last.effective; reason == "" && last.reason == "" && last.written && prev != nil && total != 0 && *prev != 0 &&
+		(total > 0) == (*prev > 0) && math.Abs(total-*prev) < batteryPowerDeadband {
+		if _, r := capBatteryPower(*prev, charge, discharge, bal, gridCharge, gridDischarge); r == "" {
+			total = *prev
+		}
+	}
 	applied := batteryPowerCap{requested: &requested, effective: new(total), reason: reason, written: len(bb) > 0}
 	defer func() { site.setBatteryPowerApplied(applied) }()
 

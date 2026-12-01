@@ -170,8 +170,25 @@ func TestBatteryPowerConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Gtrue;P1500;M1;Gfalse;", log)
 
-	// optional
+	// a refresh of its own is optional
 	c := base()
+	c["batteryrefresh"] = js(`log = (typeof log === "undefined" ? "" : log) + "R" + batteryMode + ";"`)
+	m, err = NewConfigurableFromConfig(ctx, c)
+	require.NoError(t, err)
+	r, ok = api.Cap[api.BatteryRefresher](m)
+	require.True(t, ok)
+	r.(*batteryControl).clock = clock.NewMock()
+	bc, _ = api.Cap[api.BatteryController](m)
+	require.NoError(t, bc.SetBatteryMode(api.BatteryCharge))
+	r.(*batteryControl).clock.(*clock.Mock).Add(20 * time.Second)
+	require.NoError(t, r.RefreshBattery())
+
+	log, err = logG()
+	require.NoError(t, err)
+	assert.Equal(t, "Gtrue;P1500;M1;Gfalse;M3;R3;", log)
+
+	// optional
+	c = base()
 	delete(c, "batterygridcharge")
 	m, err = NewConfigurableFromConfig(ctx, c)
 	require.NoError(t, err)
@@ -185,10 +202,99 @@ func TestBatteryPowerConfig(t *testing.T) {
 		{"no power limits", func(c map[string]any) { delete(c, "maxchargepower") }},
 		{"no mode", func(c map[string]any) { delete(c, "batterymode"); delete(c, "batterymodes") }},
 		{"grid charge without power", func(c map[string]any) { delete(c, "batterypower") }},
+		{"refresh without timeout", func(c map[string]any) {
+			c["batteryrefresh"] = map[string]any{"source": "const", "value": 0}
+			delete(c, "batterytimeout")
+			delete(c, "batterypower")
+			delete(c, "batterygridcharge")
+		}},
 	} {
 		c := base()
 		tc.modify(c)
 		_, err := NewConfigurableFromConfig(ctx, c)
 		assert.Error(t, err, tc.name)
 	}
+}
+
+// TestBatteryControlWholeWatts guards that setpoints equal in whole watts are not written again
+func TestBatteryControlWholeWatts(t *testing.T) {
+	b, _, writes, _ := testBatteryControl(time.Minute)
+
+	require.NoError(t, b.SetBatteryPower(1000))
+	take(writes)
+
+	require.NoError(t, b.SetBatteryPower(1000.3))
+	assert.Empty(t, take(writes))
+
+	require.NoError(t, b.SetBatteryPower(1000.6))
+	assert.Equal(t, []batteryWrite{powerWrite(1000.6)}, take(writes))
+}
+
+// TestBatteryControlRefreshInterval runs the refresh in control cycles of 10 s and 30 s, each cycle up to 5 s late,
+// and guards that the device's fallback after its timeout never ends a held setpoint or mode between two writes
+func TestBatteryControlRefreshInterval(t *testing.T) {
+	const timeout = time.Minute
+
+	for _, interval := range []time.Duration{10 * time.Second, 30 * time.Second} {
+		for _, held := range []string{"setpoint", "mode"} {
+			b, clk, writes, _ := testBatteryControl(timeout)
+
+			if held == "setpoint" {
+				require.NoError(t, b.SetBatteryPower(1000))
+			} else {
+				require.NoError(t, b.SetBatteryMode(api.BatteryCharge))
+			}
+			take(writes)
+
+			var (
+				last   = clk.Now()
+				maxGap time.Duration
+				count  int
+			)
+
+			// a cycle late by a varying jitter, the next one on schedule again
+			start := clk.Now()
+			for k := 1; k <= 60; k++ {
+				jitter := time.Duration(k*7%6) * time.Second
+				clk.Set(start.Add(time.Duration(k)*interval + jitter))
+
+				require.NoError(t, b.RefreshBattery())
+				if len(take(writes)) > 0 {
+					maxGap = max(maxGap, clk.Since(last))
+					last = clk.Now()
+					count++
+				}
+			}
+
+			assert.Less(t, maxGap, timeout, "%v %s: longest time without a write", interval, held)
+			t.Logf("interval %v %s: %d refreshes in %v, longest gap %v", interval, held, count, 60*interval, maxGap)
+		}
+	}
+}
+
+// TestBatteryControlRefreshMode guards that a separate refresh rewrites a held mode in place of the mode itself
+func TestBatteryControlRefreshMode(t *testing.T) {
+	b, clk, writes, _ := testBatteryControl(time.Minute)
+
+	var refreshed []api.BatteryMode
+	b.refreshMode = func(mode api.BatteryMode) error {
+		refreshed = append(refreshed, mode)
+		return nil
+	}
+
+	require.NoError(t, b.SetBatteryMode(api.BatteryCharge))
+	take(writes)
+
+	clk.Add(20 * time.Second)
+	require.NoError(t, b.RefreshBattery())
+	assert.Empty(t, take(writes))
+	assert.Equal(t, []api.BatteryMode{api.BatteryCharge}, refreshed)
+
+	// a setpoint is written in full
+	require.NoError(t, b.SetBatteryPower(1000))
+	take(writes)
+	clk.Add(20 * time.Second)
+	require.NoError(t, b.RefreshBattery())
+	assert.Equal(t, []batteryWrite{powerWrite(1000)}, take(writes))
+	assert.Len(t, refreshed, 1)
 }

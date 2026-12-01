@@ -40,6 +40,7 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		BatteryPower          *plugin.Config // optional, power setpoint in W, positive discharges
 		BatteryGridCharge     *plugin.Config // optional, the device's own grid charging permission, with batteryPower
 		BatteryTimeout        time.Duration  // optional, the device ends a held mode or setpoint by itself after this long
+		BatteryRefresh        *plugin.Config // optional, rewrites a held mode on refresh instead of batteryMode
 	}
 
 	if err := util.DecodeOther(other, &cc); err != nil {
@@ -165,6 +166,17 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 
 			ctrl := newBatteryControl(setMode, setPower, cc.BatteryTimeout)
 			ctrl.setGridCharge = setGridCharge
+
+			if cc.BatteryRefresh != nil {
+				if cc.BatteryTimeout <= 0 {
+					return nil, errors.New("battery refresh: requires batterytimeout")
+				}
+				refreshS, err := cc.BatteryRefresh.IntSetter(ctx, "batteryMode")
+				if err != nil {
+					return nil, fmt.Errorf("battery refresh: %w", err)
+				}
+				ctrl.refreshMode = func(mode api.BatteryMode) error { return refreshS(int64(mode)) }
+			}
 			implement.Has(m, implement.BatteryController(implement.BatteryModes(modes...), ctrl.SetBatteryMode))
 			if setPower != nil {
 				implement.Has[api.BatteryPowerController](m, ctrl)
@@ -180,8 +192,8 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 			implement.Has(m, implement.BatteryController(batteryModesSocLimit, limitController))
 		}
 
-		if cc.BatteryMode == nil && (cc.BatteryPower != nil || cc.BatteryGridCharge != nil || cc.BatteryTimeout > 0) {
-			return nil, errors.New("battery power, grid charge and timeout: require batterymode")
+		if cc.BatteryMode == nil && (cc.BatteryPower != nil || cc.BatteryGridCharge != nil || cc.BatteryTimeout > 0 || cc.BatteryRefresh != nil) {
+			return nil, errors.New("battery power, grid charge, timeout and refresh: require batterymode")
 		}
 
 		return m, nil

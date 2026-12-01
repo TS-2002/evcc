@@ -807,9 +807,39 @@ render: |
                 encoding: uint16
         script: |
           mode := 1 // charge, also holds the battery idle at 0 W
-          if batteryPower > 0 { mode = 2 } // discharge
+          if int(batteryPower + 0.5) > 0 { mode = 2 } // discharge, rounded as the power
           mode
   batterytimeout: 1m # forced period (47083)
+  # a held mode is refreshed by its forced command alone, as the watchdog does without the power setpoint; the hold
+  # modes only write limits the inverter keeps, they need no refresh
+  batteryrefresh:
+    source: switch
+    switch:
+      - case: 3 # charge
+        set:
+          source: const
+          value: 1 # charge
+          set:
+            source: modbus
+            {{- include "modbus" . | indent 10 }}
+            register:
+              address: 47100 # Forcible charge/discharge
+              type: writesingle
+              encoding: uint16
+      - case: 5 # discharge
+        set:
+          source: const
+          value: 2 # discharge
+          set:
+            source: modbus
+            {{- include "modbus" . | indent 10 }}
+            register:
+              address: 47100 # Forcible charge/discharge
+              type: writesingle
+              encoding: uint16
+    default:
+      source: sleep
+      duration: 0s
   # evcc enables grid charging while a setpoint or the charge mode holds and the site allows it, before the
   # setpoint and after the mode
   batterygridcharge:

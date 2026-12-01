@@ -1,6 +1,7 @@
 package meter
 
 import (
+	"math"
 	"sync"
 	"time"
 
@@ -18,6 +19,8 @@ type batteryControl struct {
 	setPower func(float64) error // nil without power setpoint
 	// the device's grid charging permission, nil without; the control cycle writes it on change only
 	setGridCharge func(bool) error
+	// rewrites a held mode on refresh, nil = the mode is written again in full
+	refreshMode func(api.BatteryMode) error
 	timeout       time.Duration // the device ends a held mode or setpoint by itself after this long, 0 = never
 
 	mode    api.BatteryMode // last mode written, unknown = none or unknown device state
@@ -54,12 +57,13 @@ func (b *batteryControl) SetBatteryMode(mode api.BatteryMode) error {
 	return nil
 }
 
-// SetBatteryPower writes a changed setpoint, an unchanged one is left to the refresh
+// SetBatteryPower writes a changed setpoint, an unchanged one is left to the refresh. Setpoints are compared in whole
+// watts, as devices take them.
 func (b *batteryControl) SetBatteryPower(power float64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.power != nil && *b.power == power {
+	if b.power != nil && math.Round(*b.power) == math.Round(power) {
 		return nil
 	}
 
@@ -102,6 +106,8 @@ func (b *batteryControl) RefreshBattery() error {
 	switch {
 	case b.power != nil:
 		err = b.setPower(*b.power)
+	case b.mode != api.BatteryUnknown && b.mode != api.BatteryNormal && b.refreshMode != nil:
+		err = b.refreshMode(b.mode)
 	case b.mode != api.BatteryUnknown && b.mode != api.BatteryNormal:
 		err = b.setMode(b.mode)
 	default:

@@ -2,6 +2,7 @@ package meter
 
 import (
 	"encoding/binary"
+	"github.com/benbjohnson/clock"
 	"maps"
 	"math"
 	"net"
@@ -188,7 +189,16 @@ func TestHuaweiPowerControl(t *testing.T) {
 	require.NoError(t, bpc.SetBatteryPower(2000.5))
 	assert.Equal(t, []uint16{0, 2001}, written(h.take(), 47249))
 	require.NoError(t, bpc.SetBatteryPower(0.4))
-	assert.Equal(t, []uint16{0, 0}, written(h.take(), 47249))
+	w = h.take()
+	assert.Equal(t, []uint16{0, 0}, written(w, 47249))
+	// the mode follows the rounded power: 0.4 W holds with forced charge
+	assert.Equal(t, []uint16{1}, written(w, 47100))
+	require.NoError(t, bpc.SetBatteryPower(0.6))
+	assert.Equal(t, []uint16{2}, written(h.take(), 47100))
+
+	// equal in whole watts: not written again
+	require.NoError(t, bpc.SetBatteryPower(0.9))
+	assert.Empty(t, h.take())
 
 	// neither does the charge mode
 	bc, ok := api.Cap[api.BatteryController](m)
@@ -196,6 +206,34 @@ func TestHuaweiPowerControl(t *testing.T) {
 	require.NoError(t, bc.SetBatteryMode(api.BatteryCharge))
 	assert.NotContains(t, addrs(h.take()), uint16(47087))
 
+	// a held forced mode is refreshed by its command alone, a hold mode not at all
+	ctrl, ok := r.(*batteryControl)
+	require.True(t, ok)
+	clk := clock.NewMock()
+	ctrl.clock = clk
+
+	for _, tc := range []struct {
+		mode   api.BatteryMode
+		writes []regWrite
+	}{
+		{api.BatteryCharge, []regWrite{{47100, []uint16{1}}}},
+		{api.BatteryDischarge, []regWrite{{47100, []uint16{2}}}},
+		{api.BatteryHoldDischarge, nil},
+		{api.BatteryHoldCharge, nil},
+	} {
+		require.NoError(t, bc.SetBatteryMode(tc.mode))
+		h.take()
+		clk.Add(20 * time.Second)
+		require.NoError(t, r.RefreshBattery())
+		assert.Equal(t, tc.writes, h.take(), "%s", tc.mode)
+	}
+
+	// a setpoint is refreshed in full
+	require.NoError(t, bpc.SetBatteryPower(-1000))
+	h.take()
+	clk.Add(20 * time.Second)
+	require.NoError(t, r.RefreshBattery())
+	assert.Equal(t, []uint16{47247, 47249, 47083, 47246, 47100}, addrs(h.take()))
 }
 
 func TestSolarEdgePowerControl(t *testing.T) {

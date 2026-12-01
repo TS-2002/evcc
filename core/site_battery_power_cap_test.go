@@ -226,3 +226,44 @@ func TestCapBatteryPowerPrevious(t *testing.T) {
 	b.power.EXPECT().SetBatteryPower(2000.0)
 	cycle(1800, 200)
 }
+
+// TestBatteryPowerDeadband guards that an uncapped setpoint that changed by less than the deadband is not written
+// again, while 0, a change of direction and a cap always are
+func TestBatteryPowerDeadband(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	b := powerBatteryMock(ctrl)
+
+	var writes []float64
+	b.power.EXPECT().SetBatteryPower(gomock.Any()).DoAndReturn(func(v float64) error {
+		writes = append(writes, v)
+		return nil
+	}).AnyTimes()
+
+	site := powerSite(b.meter)
+	site.batteryPowerReleased = true
+	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteriesFresh = []bool{true}
+	site.gridFresh = true
+
+	for _, tc := range []struct {
+		request, effective float64
+	}{
+		{1000, 1000},
+		{1030, 1000}, // within the deadband
+		{970, 1000},
+		{1049, 1000},
+		{1050, 1050}, // outside
+		{20, 20},
+		{0, 0},     // 0 always
+		{-20, -20}, // direction always
+		{20, 20},
+		{6000, 5000}, // capped
+		{4980, 4980}, // the last one capped
+	} {
+		require.NoError(t, site.SetBatteryPowerExternal(new(tc.request)))
+		require.True(t, site.updateBatteryPower())
+		assert.Equal(t, tc.effective, *site.batteryPowerApplied.effective, "request %v", tc.request)
+		assert.Equal(t, tc.request, *site.batteryPowerApplied.requested)
+		assert.Equal(t, tc.effective, writes[len(writes)-1], "request %v", tc.request)
+	}
+}

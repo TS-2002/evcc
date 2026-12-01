@@ -195,6 +195,7 @@ func TestHuaweiPowerControl(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, bc.SetBatteryMode(api.BatteryCharge))
 	assert.NotContains(t, addrs(h.take()), uint16(47087))
+
 }
 
 func TestSolarEdgePowerControl(t *testing.T) {
@@ -404,9 +405,18 @@ func TestVertoPowerControl(t *testing.T) {
 		assert.Equal(t, uint16(1), s.chaGri, "%v W grid charging", tc.power)
 	}
 
-	// normal hands back, grid charging is left to its setter
+	// the charge mode leaves grid charging to its setter, a refresh of the held mode cannot enable it
 	bc, ok := api.Cap[api.BatteryController](m)
 	require.True(t, ok)
+	require.NoError(t, gc.SetBatteryGridCharge(false))
+	h.take()
+	require.NoError(t, bc.SetBatteryMode(api.BatteryCharge))
+	assert.NotContains(t, order(h.take()), uint16(15))
+	assert.Equal(t, uint16(0), read().chaGri)
+	require.NoError(t, gc.SetBatteryGridCharge(true))
+	h.take()
+
+	// normal hands back, grid charging is left to its setter
 	require.NoError(t, bc.SetBatteryMode(api.BatteryNormal))
 	assert.NotContains(t, order(h.take()), uint16(15))
 	assert.Equal(t, uint16(0), read().mode)
@@ -473,7 +483,8 @@ func TestPowerControlNaN(t *testing.T) {
 	}
 }
 
-// TestVertoNormalWithoutPowerControl guards that normal leaves ChaGriSet alone without the power setpoint
+// TestVertoNormalWithoutPowerControl guards that without the power setpoint normal leaves ChaGriSet alone and the
+// charge mode writes it
 func TestVertoNormalWithoutPowerControl(t *testing.T) {
 	h, port, _, base := vertoServer(t)
 
@@ -493,4 +504,8 @@ func TestVertoNormalWithoutPowerControl(t *testing.T) {
 
 	require.NoError(t, bc.SetBatteryMode(api.BatteryNormal))
 	assert.NotContains(t, addrs(h.take()), base+15, "ChaGriSet")
+
+	// the charge mode enables grid charging itself, as before
+	require.NoError(t, bc.SetBatteryMode(api.BatteryCharge))
+	assert.Contains(t, addrs(h.take()), base+15, "ChaGriSet")
 }

@@ -94,42 +94,85 @@ func (site *Site) expireBatteryPowerExternal() {
 	}
 }
 
+// updateBatteries runs the battery part of the control cycle: an external power setpoint replaces the battery mode
+// logic, no mode is written while it holds. The device grid charging follows, then the held mode or setpoint is
+// refreshed.
+func (site *Site) updateBatteries(batteryGridChargeActive, batteryGridDischargeActive bool, rate api.Rate) {
+	ended := site.updateGuardInterventions()
+	if site.updateBatteryPower() {
+		site.refreshBatteries()
+		return
+	}
+
+	if mode := site.GetBatteryMode(); ended && batteryModeModified(mode) {
+		// the guard changed the device behind an unchanged site mode
+		if err := site.applyBatteryMode(mode); err != nil {
+			site.log.ERROR.Println("battery mode:", err)
+		}
+	}
+	site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
+
+	// after the mode write, which may leave it unknown
+	site.updateBatteryGridChargeMode()
+	site.refreshBatteries()
+}
+
 // updateBatteryPower applies the external power setpoint and reports whether it holds. Without one, after expiry,
 // release or at startup, the power controlled batteries are handed back to normal once.
 func (site *Site) updateBatteryPower() bool {
 	site.expireBatteryPowerExternal()
 	power := site.GetBatteryPowerExternal()
 
-	// the device's grid charging follows the switch only while the setpoint holds: enabled before the setpoint is
-	// written, disabled after the handback, whose mode write makes it unknown
+	// without setpoint the device grid charging follows the mode, written after it
 	if power == nil {
 		site.setBatteryPowerApplied(batteryPowerCap{})
-		if !site.batteryPowerReleased && !site.handBatteryPowerToMode() {
+		if !site.isBatteryPowerReleased() && !site.handBatteryPowerToMode() {
 			site.releaseBatteryPower()
 		}
-		site.updateBatteryGridCharge(false)
 		return false
 	}
 
-	site.updateBatteryGridCharge(site.GetBatteryGridCharge())
+	// enabled before the setpoint is written
+	gridCharge := site.GetBatteryGridCharge()
+	site.updateBatteryGridCharge(func(string) bool { return gridCharge })
 
+	site.Lock()
 	site.batteryPowerReleased = false
+	site.Unlock()
+
 	site.applyBatteryPower(*power)
 
 	return true
 }
 
+// isBatteryPowerReleased reports whether the power controlled batteries were handed back to normal
+func (site *Site) isBatteryPowerReleased() bool {
+	site.RLock()
+	defer site.RUnlock()
+	return site.batteryPowerReleased
+}
+
+// updateBatteryGridChargeMode sets the device grid charging without setpoint: enabled for a battery in charge mode
+// while grid charging is allowed. A held mode writes nothing.
+func (site *Site) updateBatteryGridChargeMode() {
+	gridCharge := site.GetBatteryGridCharge()
+	site.updateBatteryGridCharge(func(name string) bool {
+		return gridCharge && site.batteryModeApplied[name] == api.BatteryCharge
+	})
+}
+
 // forgetBatteryGridCharge marks the device grid charging unknown after a battery mode was written: a mode may set it
-// on some devices, the next cycle writes it again
+// on some devices, it is written again after the mode
 func (site *Site) forgetBatteryGridCharge(name string) {
 	site.Lock()
 	delete(site.batteryGridChargeApplied, name)
 	site.Unlock()
 }
 
-// updateBatteryGridCharge sets the grid charging of the batteries that have one, written on change only. Unknown at
-// startup and after a failed write, it is written in the next cycle.
-func (site *Site) updateBatteryGridCharge(enable bool) {
+// updateBatteryGridCharge sets the grid charging of the power controlled batteries that have one as wanted per
+// battery meter name, written on change only, off for the others. Unknown at startup, after a mode write and after
+// a failed write, it is written in the next call.
+func (site *Site) updateBatteryGridCharge(want func(name string) bool) {
 	for _, dev := range site.batteryMeters {
 		gc, ok := api.Cap[api.BatteryGridChargeController](dev.Instance())
 		if !ok {
@@ -137,7 +180,7 @@ func (site *Site) updateBatteryGridCharge(enable bool) {
 		}
 
 		name := dev.Config().Name
-		val := enable && site.batteryPowerControl(dev)
+		val := site.batteryPowerControl(dev) && want(name)
 
 		site.Lock()
 		applied, known := site.batteryGridChargeApplied[name]
@@ -208,7 +251,10 @@ func (site *Site) releaseBatteryPower() {
 	}
 
 	site.SetBatteryMode(api.BatteryNormal)
+
+	site.Lock()
 	site.batteryPowerReleased = true
+	site.Unlock()
 }
 
 // batteryPowerShare is a power controlled battery with its limits of this cycle, nil = unknown
@@ -452,6 +498,7 @@ func (site *Site) applyBatteryPower(total float64) {
 
 	requested := total
 	total, reason := capBatteryPower(total, charge, discharge, bal, site.GetBatteryGridCharge(), site.GetBatteryGridDischarge())
+
 	applied := batteryPowerCap{requested: &requested, effective: new(total), reason: reason, written: len(bb) > 0}
 	defer func() { site.setBatteryPowerApplied(applied) }()
 

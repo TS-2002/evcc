@@ -294,6 +294,7 @@ render: |
       set:
         source: sequence
         set:
+        {{- if not (and .batterypowercontrol .maxchargepower .maxdischargepower) }}
         - source: const
           value: 1 # off
           set:
@@ -301,6 +302,9 @@ render: |
             {{- include "modbus-connection" . | indent 10 }}
             id: 1
             value: 124:0:ChaGriSet
+        {{- else }}
+        # with the power setpoint batterygridcharge is the only writer of ChaGriSet
+        {{- end }}
         - source: const
           value: 2
           set:
@@ -425,8 +429,8 @@ render: |
         }
         mode
   batterytimeout: 60s # InOutWRte_RvrtTms
-  # grid charging, 0 = PV only: evcc enables it while a setpoint holds and the site allows grid charging, written
-  # before the setpoint
+  # grid charging, 0 = PV only: evcc enables it while a setpoint or the charge mode holds and the site allows grid
+  # charging, written before the setpoint and after the mode
   batterygridcharge:
     source: convert
     convert: bool2int

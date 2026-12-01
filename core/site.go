@@ -422,7 +422,7 @@ func (site *Site) releaseBatteriesOnShutdown() {
 			site.log.ERROR.Println("battery mode:", err)
 		}
 	}
-	site.updateBatteryGridCharge(false)
+	site.updateBatteryGridCharge(func(string) bool { return false })
 }
 
 // restoreBatteryGridSwitches restores the grid charge and discharge switches, off when never set
@@ -1455,18 +1455,7 @@ func (site *Site) update(lp updater) {
 	}
 	site.publish(keys.BatteryGridDischargeActive, batteryGridDischargeActive)
 
-	// an external power setpoint replaces the battery mode logic, no mode is written while it holds
-	ended := site.updateGuardInterventions()
-	if !site.updateBatteryPower() {
-		if mode := site.GetBatteryMode(); ended && batteryModeModified(mode) {
-			// the guard changed the device behind an unchanged site mode
-			if err := site.applyBatteryMode(mode); err != nil {
-				site.log.ERROR.Println("battery mode:", err)
-			}
-		}
-		site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
-	}
-	site.refreshBatteries()
+	site.updateBatteries(batteryGridChargeActive, batteryGridDischargeActive, rate)
 
 	// re-evaluate against the updated loadpoint state
 	site.publishSuggestions()

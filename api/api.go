@@ -97,7 +97,7 @@ type BatteryPowerController interface {
 }
 
 // BatteryGridChargeController optionally enables the device's own permission to charge the home battery from the
-// grid. It is enabled only while a power setpoint holds and grid charging is allowed for the site.
+// grid. It is enabled only while a power setpoint or the charge mode holds and grid charging is allowed for the site.
 type BatteryGridChargeController interface {
 	SetBatteryGridCharge(enable bool) error
 }

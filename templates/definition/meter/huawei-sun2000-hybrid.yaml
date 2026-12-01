@@ -810,7 +810,8 @@ render: |
           if batteryPower > 0 { mode = 2 } // discharge
           mode
   batterytimeout: 1m # forced period (47083)
-  # evcc enables grid charging while a setpoint holds and the site allows it, before the forced mode
+  # evcc enables grid charging while a setpoint or the charge mode holds and the site allows it, before the
+  # setpoint and after the mode
   batterygridcharge:
     source: convert
     convert: bool2int

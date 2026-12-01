@@ -167,11 +167,11 @@ func TestBatteryPowerModeReplacesSetpoint(t *testing.T) {
 	assert.NotNil(t, site.GetBatteryPowerExternal())
 }
 
-// batteryCycle runs the battery part of a control cycle: the setpoint, or the modes without one
-func batteryCycle(site *Site) {
-	if !site.updateBatteryPower() {
-		site.updateBatteryMode(false, false, api.Rate{})
-	}
+// batteryCycle runs the battery part of a control cycle: the setpoint, or the modes without one, and the device grid
+// charging. It reports whether the setpoint holds.
+func batteryCycle(site *Site) bool {
+	site.updateBatteries(false, false, api.Rate{})
+	return site.GetBatteryPowerExternal() != nil
 }
 
 // an external mode set after a setpoint held longer than the mode timeout expires as well
@@ -459,8 +459,8 @@ func TestBatteryGridChargeDevice(t *testing.T) {
 		b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1),
 		b.grid.EXPECT().SetBatteryGridCharge(false).Times(1),
 	)
-	assert.False(t, site.updateBatteryPower())
-	assert.False(t, site.updateBatteryPower())
+	assert.False(t, batteryCycle(site))
+	assert.False(t, batteryCycle(site))
 
 	// grid charging on, the setpoint begins: enabled before it is written
 	require.NoError(t, site.SetBatteryGridCharge(true))
@@ -469,45 +469,45 @@ func TestBatteryGridChargeDevice(t *testing.T) {
 		b.grid.EXPECT().SetBatteryGridCharge(true).Times(1),
 		b.power.EXPECT().SetBatteryPower(-2000.0).Times(1),
 	)
-	assert.True(t, site.updateBatteryPower())
+	assert.True(t, batteryCycle(site))
 
 	// no more writes, not on a sign change either
 	for _, p := range []float64{-1000, 1000, 0, -3000} {
 		require.NoError(t, site.SetBatteryPowerExternal(new(p)))
 		b.power.EXPECT().SetBatteryPower(p).Times(1)
-		assert.True(t, site.updateBatteryPower())
+		assert.True(t, batteryCycle(site))
 	}
 
 	// switched off: disabled once, the cap carries the rest
 	require.NoError(t, site.SetBatteryGridCharge(false))
 	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
 	b.power.EXPECT().SetBatteryPower(0.0).Times(2)
-	assert.True(t, site.updateBatteryPower())
-	assert.True(t, site.updateBatteryPower())
+	assert.True(t, batteryCycle(site))
+	assert.True(t, batteryCycle(site))
 
 	// on again, then released: disabled once
 	require.NoError(t, site.SetBatteryGridCharge(true))
 	b.grid.EXPECT().SetBatteryGridCharge(true).Times(1)
 	b.power.EXPECT().SetBatteryPower(-3000.0).Times(1)
-	assert.True(t, site.updateBatteryPower())
+	assert.True(t, batteryCycle(site))
 
 	require.NoError(t, site.SetBatteryPowerExternal(nil))
 	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
 	b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1)
-	assert.False(t, site.updateBatteryPower())
-	assert.False(t, site.updateBatteryPower())
+	assert.False(t, batteryCycle(site))
+	assert.False(t, batteryCycle(site))
 
 	// expiry: disabled once
 	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
 	b.grid.EXPECT().SetBatteryGridCharge(true).Times(1)
 	b.power.EXPECT().SetBatteryPower(-1000.0).Times(1)
-	assert.True(t, site.updateBatteryPower())
+	assert.True(t, batteryCycle(site))
 
 	site.batteryPowerExternalTimer = time.Now().Add(-batteryPowerExternalTimeout - time.Second)
 	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
 	b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1)
-	assert.False(t, site.updateBatteryPower())
-	assert.False(t, site.updateBatteryPower())
+	assert.False(t, batteryCycle(site))
+	assert.False(t, batteryCycle(site))
 
 	// a failed write is retried in the next cycle, the setpoint is written anyway
 	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
@@ -516,9 +516,9 @@ func TestBatteryGridChargeDevice(t *testing.T) {
 		b.grid.EXPECT().SetBatteryGridCharge(true).Times(1),
 	)
 	b.power.EXPECT().SetBatteryPower(-1000.0).Times(3)
-	assert.True(t, site.updateBatteryPower())
-	assert.True(t, site.updateBatteryPower())
-	assert.True(t, site.updateBatteryPower())
+	assert.True(t, batteryCycle(site))
+	assert.True(t, batteryCycle(site))
+	assert.True(t, batteryCycle(site))
 }
 
 // TestBatteryGridSwitchesRestore guards that after a restart the switches are off unless stored, and stored ones
@@ -619,13 +619,13 @@ func TestBatteryGridChargeExcluded(t *testing.T) {
 	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
 	b.grid.EXPECT().SetBatteryGridCharge(true).Times(1)
 	b.power.EXPECT().SetBatteryPower(-1000.0).Times(1)
-	assert.True(t, site.updateBatteryPower())
+	assert.True(t, batteryCycle(site))
 
 	// excluded, the device timeout too short for the interval: no setpoint for it, grid charging off once
 	site.checkBatteryTimeouts(time.Minute)
 	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
-	site.updateBatteryPower()
-	site.updateBatteryPower()
+	batteryCycle(site)
+	batteryCycle(site)
 }
 
 // TestCheckGridMeterPowerControl guards the warning about a grid meter of the same template without the setpoint's
@@ -657,31 +657,127 @@ func TestCheckGridMeterPowerControl(t *testing.T) {
 	}
 }
 
-// TestBatteryGridChargeAfterMode guards that a battery mode written by evcc makes the device grid charging unknown:
-// the next cycle writes it once again, nothing is written while no mode is
-func TestBatteryGridChargeAfterMode(t *testing.T) {
+// TestBatteryGridChargeMode guards the device grid charging without setpoint: enabled for the charge mode while grid
+// charging is allowed, written after the mode and on change only, so a held mode writes nothing. A change between
+// setpoint and mode writes it at most once.
+func TestBatteryGridChargeMode(t *testing.T) {
 	cleanSwitchSettings(t)
 	ctrl := gomock.NewController(t)
 	b := gridChargeBatteryMock(ctrl)
 
 	site := powerSite(b.meter)
 	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteriesFresh = []bool{true}
+	site.gridFresh = true
+	site.checkBatteryTimeouts(10 * time.Second)
+
+	// startup: normal, then disabled once
+	gomock.InOrder(
+		b.mode.EXPECT().SetBatteryMode(api.BatteryNormal),
+		b.grid.EXPECT().SetBatteryGridCharge(false),
+	)
+	batteryCycle(site)
+	batteryCycle(site)
+
+	// charge mode with grid charging allowed: enabled after the mode, then held without writes
+	require.NoError(t, site.SetBatteryModeExternal(api.BatteryCharge))
+	gomock.InOrder(
+		b.mode.EXPECT().SetBatteryMode(api.BatteryCharge),
+		b.grid.EXPECT().SetBatteryGridCharge(true),
+	)
+	for range 10 {
+		batteryCycle(site)
+	}
+
+	// switched off and on while the mode holds: once each
+	require.NoError(t, site.SetBatteryGridCharge(false))
+	b.grid.EXPECT().SetBatteryGridCharge(false)
+	batteryCycle(site)
+	batteryCycle(site)
+
+	require.NoError(t, site.SetBatteryGridCharge(true))
+	b.grid.EXPECT().SetBatteryGridCharge(true)
+	batteryCycle(site)
+	batteryCycle(site)
+
+	// a setpoint takes over: no grid charge write, it is enabled already
+	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
+	b.power.EXPECT().SetBatteryPower(-1000.0).Times(2)
+	assert.True(t, batteryCycle(site))
+	assert.True(t, batteryCycle(site))
+
+	// a hold mode replaces it: the mode, then disabled once
+	require.NoError(t, site.SetBatteryModeExternal(api.BatteryHoldDischarge))
+	gomock.InOrder(
+		b.mode.EXPECT().SetBatteryMode(api.BatteryHoldDischarge),
+		b.grid.EXPECT().SetBatteryGridCharge(false),
+	)
+	for range 5 {
+		assert.False(t, batteryCycle(site))
+	}
+
+	// back to the charge mode: the mode, then enabled once
+	require.NoError(t, site.SetBatteryModeExternal(api.BatteryCharge))
+	gomock.InOrder(
+		b.mode.EXPECT().SetBatteryMode(api.BatteryCharge),
+		b.grid.EXPECT().SetBatteryGridCharge(true),
+	)
+	batteryCycle(site)
+	batteryCycle(site)
+
+	// grid charging off: the charge mode charges from pv only
+	require.NoError(t, site.SetBatteryGridCharge(false))
+	b.grid.EXPECT().SetBatteryGridCharge(false)
+	batteryCycle(site)
+}
+
+// TestBatteryGridChargeModeSetpointToCharge guards the change from a setpoint to the charge mode with grid charging
+// allowed: the mode write leaves the device grid charging unknown, it is written once right after the mode
+func TestBatteryGridChargeModeSetpointToCharge(t *testing.T) {
+	cleanSwitchSettings(t)
+	ctrl := gomock.NewController(t)
+	b := gridChargeBatteryMock(ctrl)
+
+	site := powerSite(b.meter)
+	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteriesFresh = []bool{true}
+	site.gridFresh = true
 	site.batteryPowerReleased = true
 
-	// startup: disabled once
-	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
-	assert.False(t, site.updateBatteryPower())
-	assert.False(t, site.updateBatteryPower())
+	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
+	gomock.InOrder(
+		b.grid.EXPECT().SetBatteryGridCharge(true),
+		b.power.EXPECT().SetBatteryPower(-1000.0),
+	)
+	batteryCycle(site)
 
-	// a mode, such as charge, may set the device's grid charging by itself
-	b.mode.EXPECT().SetBatteryMode(api.BatteryCharge).Times(1)
-	require.NoError(t, site.applyBatteryMode(api.BatteryCharge))
+	require.NoError(t, site.SetBatteryModeExternal(api.BatteryCharge))
+	gomock.InOrder(
+		b.mode.EXPECT().SetBatteryMode(api.BatteryCharge),
+		b.grid.EXPECT().SetBatteryGridCharge(true),
+	)
+	for range 5 {
+		batteryCycle(site)
+	}
+}
 
-	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
-	assert.False(t, site.updateBatteryPower())
-	assert.False(t, site.updateBatteryPower())
+// TestBatteryGridChargeWithoutPowerControl guards that a battery with modes only is left as upstream: no grid charge
+// is written, the charge mode is
+func TestBatteryGridChargeWithoutPowerControl(t *testing.T) {
+	cleanSwitchSettings(t)
+	ctrl := gomock.NewController(t)
+	mode := batteryControllerMock(ctrl)
 
-	// the same mode is not written again: nothing more
-	require.NoError(t, site.applyBatteryMode(api.BatteryCharge))
-	assert.False(t, site.updateBatteryPower())
+	site := powerSite(&struct {
+		api.Meter
+		api.BatteryController
+	}{BatteryController: mode})
+	site.checkBatteryTimeouts(10 * time.Second)
+	require.NoError(t, site.SetBatteryGridCharge(true))
+
+	require.NoError(t, site.SetBatteryModeExternal(api.BatteryCharge))
+	mode.EXPECT().SetBatteryMode(api.BatteryCharge)
+	for range 3 {
+		batteryCycle(site)
+	}
 }

@@ -21,7 +21,7 @@ type batteryControl struct {
 	setGridCharge func(bool) error
 	// rewrites a held mode on refresh, nil = the mode is written again in full
 	refreshMode func(api.BatteryMode) error
-	timeout       time.Duration // the device ends a held mode or setpoint by itself after this long, 0 = never
+	timeout     time.Duration // the device ends a held mode or setpoint by itself after this long, 0 = never
 
 	mode    api.BatteryMode // last mode written, unknown = none or unknown device state
 	power   *float64        // last setpoint written, nil = none

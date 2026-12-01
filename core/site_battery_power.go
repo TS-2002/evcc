@@ -96,8 +96,15 @@ func (site *Site) expireBatteryPowerExternal() {
 
 // updateBatteries runs the battery part of the control cycle: an external power setpoint replaces the battery mode
 // logic, no mode is written while it holds. The device grid charging follows, then the held mode or setpoint is
-// refreshed.
+// refreshed. After the release on shutdown it writes nothing.
 func (site *Site) updateBatteries(batteryGridChargeActive, batteryGridDischargeActive bool, rate api.Rate) {
+	site.batteryMu.Lock()
+	defer site.batteryMu.Unlock()
+
+	if site.batteryShutdown {
+		return
+	}
+
 	ended := site.updateGuardInterventions()
 	if site.updateBatteryPower() {
 		site.refreshBatteries()

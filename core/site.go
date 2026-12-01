@@ -133,6 +133,9 @@ type Site struct {
 	batteryGridChargeFailed   map[string]bool // device grid charging write failed in the last attempt
 	cycle                     uint64          // control cycles completed
 
+	batteryMu       sync.Mutex // battery part of the control cycle and its release on shutdown
+	batteryShutdown bool       // batteries released on shutdown, the cycle writes no more
+
 	guard          *guard.Guard             // fast guard of the root circuit beside the control cycle
 	batteryWriters map[string]*guard.Writer // write path per guarded battery
 	guardActive    map[string]bool          // batteries with a running guard intervention
@@ -415,9 +418,15 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 	return nil
 }
 
-// releaseBatteriesOnShutdown hands a held mode or setpoint back to normal and disables the device grid charging
+// releaseBatteriesOnShutdown hands a held mode or setpoint back to normal and disables the device grid charging. It
+// waits for a running cycle, later cycles write no more.
 func (site *Site) releaseBatteriesOnShutdown() {
-	if mode := site.GetBatteryMode(); batteryModeModified(mode) || !site.batteryPowerReleased {
+	site.batteryMu.Lock()
+	defer site.batteryMu.Unlock()
+
+	site.batteryShutdown = true
+
+	if mode := site.GetBatteryMode(); batteryModeModified(mode) || !site.isBatteryPowerReleased() {
 		if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
 			site.log.ERROR.Println("battery mode:", err)
 		}

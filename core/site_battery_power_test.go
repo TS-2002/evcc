@@ -2,6 +2,9 @@ package core
 
 import (
 	"errors"
+	"fmt"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -780,4 +783,74 @@ func TestBatteryGridChargeWithoutPowerControl(t *testing.T) {
 	for range 3 {
 		batteryCycle(site)
 	}
+}
+
+// TestBatteryShutdownDuringCycle guards that the release on shutdown waits for a running cycle and that no later
+// cycle writes a setpoint or enables grid charging again
+func TestBatteryShutdownDuringCycle(t *testing.T) {
+	cleanSwitchSettings(t)
+	ctrl := gomock.NewController(t)
+	b := gridChargeBatteryMock(ctrl)
+
+	var (
+		mu     sync.Mutex
+		writes []string
+	)
+	record := func(s string) {
+		mu.Lock()
+		writes = append(writes, s)
+		mu.Unlock()
+	}
+
+	b.power.EXPECT().SetBatteryPower(gomock.Any()).DoAndReturn(func(float64) error {
+		record("power")
+		return nil
+	}).AnyTimes()
+	b.grid.EXPECT().SetBatteryGridCharge(gomock.Any()).DoAndReturn(func(v bool) error {
+		record(fmt.Sprintf("grid %t", v))
+		return nil
+	}).AnyTimes()
+	b.mode.EXPECT().SetBatteryMode(gomock.Any()).DoAndReturn(func(m api.BatteryMode) error {
+		record("mode " + m.String())
+		return nil
+	}).AnyTimes()
+
+	site := powerSite(b.meter)
+	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteriesFresh = []bool{true}
+	site.gridFresh = true
+	site.batteryPowerReleased = true
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 200 {
+			// alternating setpoints, each written
+			_ = site.SetBatteryPowerExternal(new(-1000.0 - float64(i%2)*100))
+			batteryCycle(site)
+		}
+	}()
+
+	for {
+		mu.Lock()
+		n := len(writes)
+		mu.Unlock()
+		if n > 10 {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	site.releaseBatteriesOnShutdown()
+
+	mu.Lock()
+	released := len(writes)
+	assert.Equal(t, []string{"mode normal", "grid false"}, writes[released-2:])
+	mu.Unlock()
+
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Len(t, writes, released, "written after the release: %v", writes[released:])
 }

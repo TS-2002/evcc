@@ -283,6 +283,26 @@
         }
       }
     },
+    "/batterygridcharge/{enable}": {
+      "post": {
+        "operationId": "setBatteryGridCharge",
+        "summary": "Control battery grid charge",
+        "description": "Allow an external battery power setpoint to charge the home battery from the grid. Off, the setpoint charges at most the surplus measured in the control cycle. Takes effect in the next cycle.",
+        "tags": [
+          "battery"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enable"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/BooleanResult"
+          }
+        }
+      }
+    },
     "/batterygriddischarge/{enable}": {
       "post": {
         "operationId": "setBatteryGridDischarge",
@@ -4879,13 +4899,35 @@
           "maxDischargePower": {
             "description": "Summed max discharge power in W of the batteries with a power setpoint.",
             "type": "number"
+          },
+          "batteryPowerRequested": {
+            "description": "External battery power setpoint in W of this cycle, positive discharges.",
+            "type": "number"
+          },
+          "batteryPowerEffective": {
+            "description": "Setpoint in W as applied after capping, before the split over the batteries.",
+            "type": "number"
+          },
+          "batteryPowerCapReason": {
+            "description": "Why the setpoint was capped: max, gridCharge, gridDischarge or noMeasurement. Left out when not capped.",
+            "type": "string"
+          },
+          "batteryGridCharge": {
+            "description": "An external battery power setpoint may charge from the grid.",
+            "type": "boolean"
+          },
+          "batteryGridDischarge": {
+            "description": "Home battery is allowed to discharge to the grid.",
+            "type": "boolean"
           }
         },
         "required": [
           "cycle",
           "time",
           "gridPower",
-          "batteryPower"
+          "batteryPower",
+          "batteryGridCharge",
+          "batteryGridDischarge"
         ]
       },
       "Meter": {
@@ -6270,6 +6312,10 @@
           },
           "batteryGridDischarge": {
             "description": "Home battery is allowed to discharge to the grid (experimental).",
+            "type": "boolean"
+          },
+          "batteryGridCharge": {
+            "description": "An external battery power setpoint may charge the home battery from the grid.",
             "type": "boolean"
           },
           "solarAdjusted": {

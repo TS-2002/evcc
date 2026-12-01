@@ -16,12 +16,19 @@ import (
 )
 
 // cycleGolden is the cycle message of the contract with an external controller: topic <root>/site/cycle, one JSON
-// object. gridPower W, positive imports; batteryPower W, positive discharges; batterySoc % only when read in this
-// cycle; maxChargePower/maxDischargePower W, positive, summed over the batteries with a power setpoint as capped in
-// this cycle, left out when one is unknown.
-const cycleGolden = `{"cycle":1,"time":"2026-12-01T10:00:00Z","gridPower":1200,"batteryPower":-800,"batterySoc":55,"maxChargePower":5000,"maxDischargePower":4000}`
+// object, byte for byte. gridPower W, positive imports; batteryPower W, positive discharges; batterySoc % only when
+// read in this cycle; maxChargePower/maxDischargePower W, positive, summed over the batteries with a power setpoint as
+// capped in this cycle, left out when one is unknown; batteryPowerRequested/batteryPowerEffective W, the external
+// setpoint of this cycle and as applied after capping, left out without one; batteryPowerCapReason max, gridCharge,
+// gridDischarge or noMeasurement, left out when not capped; batteryGridCharge/batteryGridDischarge the switches.
+const cycleGolden = `{"cycle":1,"time":"2026-12-01T10:00:00Z","gridPower":-1200,"batteryPower":-800,"batterySoc":55,"maxChargePower":5000,"maxDischargePower":4000,"batteryPowerRequested":-3000,"batteryPowerEffective":-2000,"batteryPowerCapReason":"gridCharge","batteryGridCharge":false,"batteryGridDischarge":true}`
 
 func cycleSite(t *testing.T) (*Site, chan util.Param) {
+	site, _, ch := cycleSiteBattery(t)
+	return site, ch
+}
+
+func cycleSiteBattery(t *testing.T) (*Site, powerBattery, chan util.Param) {
 	t.Helper()
 
 	ctrl := gomock.NewController(t)
@@ -35,28 +42,49 @@ func cycleSite(t *testing.T) (*Site, chan util.Param) {
 	site.batteryPowerFresh, site.batterySocFresh = true, true
 	site.battery.Power, site.battery.Soc = -800, 55
 	m := limits(5000, 4000)
-	m.Soc = new(55.0)
+	m.Soc, m.Power = new(55.0), -800
 	site.battery.Devices = []types.Measurement{m}
+	site.batteriesFresh = []bool{true}
 
-	return site, ch
+	return site, b, ch
 }
 
 var cycleTime = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 func TestCycleGolden(t *testing.T) {
-	site, ch := cycleSite(t)
+	site, b, ch := cycleSiteBattery(t)
+	site.gridPower = -1200
+	site.batteryGridCharge = false
+	site.batteryPowerReleased = true
+
+	// grid charging off: the charge is capped at the surplus, grid plus battery
+	require.NoError(t, site.SetBatteryPowerExternal(new(-3000.0)))
+	<-ch // batteryPowerExternal
+	b.power.EXPECT().SetBatteryPower(-2000.0).Times(1)
+	require.True(t, site.updateBatteryPower())
+
 	site.publishCycle(cycleTime)
 
 	p := <-ch
 	require.Equal(t, keys.Cycle, p.Key)
 
 	c := p.Val.(cycleState)
-	b, err := c.MarshalBytes()
+	res, err := c.MarshalBytes()
 	require.NoError(t, err)
-	assert.JSONEq(t, cycleGolden, string(b))
+	assert.Equal(t, cycleGolden, string(res))
 
 	// one MQTT message
 	var _ api.BytesMarshaler = c
+}
+
+// TestCycleSetpointLeftOut guards that without a setpoint its fields are left out and the switches are sent
+func TestCycleSetpointLeftOut(t *testing.T) {
+	site, ch := cycleSite(t)
+	site.publishCycle(cycleTime)
+
+	res, err := (<-ch).Val.(cycleState).MarshalBytes()
+	require.NoError(t, err)
+	assert.Equal(t, `{"cycle":1,"time":"2026-12-01T10:00:00Z","gridPower":1200,"batteryPower":-800,"batterySoc":55,"maxChargePower":5000,"maxDischargePower":4000,"batteryGridCharge":true,"batteryGridDischarge":true}`, string(res))
 }
 
 func TestCycleIncomplete(t *testing.T) {
@@ -140,7 +168,7 @@ func TestCycleWithoutBattery(t *testing.T) {
 
 	b, err := c.MarshalBytes()
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"cycle":1,"time":"2026-12-01T10:00:00Z","gridPower":300,"batteryPower":0}`, string(b))
+	assert.Equal(t, `{"cycle":1,"time":"2026-12-01T10:00:00Z","gridPower":300,"batteryPower":0,"batteryGridCharge":false,"batteryGridDischarge":false}`, string(b))
 }
 
 // TestCycleSocMissing guards that a battery without soc leaves the summed soc out, it would count as 0

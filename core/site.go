@@ -128,6 +128,8 @@ type Site struct {
 	batteryPowerExternalTimer time.Time       // last refresh of the external setpoint
 	batteryPowerReleased      bool            // power controlled batteries were handed back to normal
 	batteryPowerExcluded      map[string]bool // batteries whose device timeout is too short for the interval
+	batteryPowerApplied       batteryPowerCap // setpoint of this cycle as requested and applied
+	batteryGridChargeApplied  map[string]bool // device grid charging last written per battery meter
 	cycle                     uint64          // control cycles completed
 
 	guard          *guard.Guard             // fast guard of the root circuit beside the control cycle
@@ -151,6 +153,7 @@ type siteState struct {
 	gridFresh         bool
 	batteryPowerFresh bool
 	batterySocFresh   bool
+	batteriesFresh    []bool // power per battery meter
 }
 
 // state returns a copy of the cached measurement state
@@ -407,6 +410,7 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 
 	// revert battery mode and power setpoint on shutdown
 	shutdown.Register(func() {
+		site.updateBatteryGridCharge(false)
 		if mode := site.GetBatteryMode(); batteryModeModified(mode) || !site.batteryPowerReleased {
 			if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
 				site.log.ERROR.Println("battery mode:", err)
@@ -953,6 +957,7 @@ func (site *Site) updateBatteryMeters() {
 	})
 	site.battery.Devices = mm
 	site.batteryPowerFresh = !slices.Contains(powerFresh, false)
+	site.batteriesFresh = powerFresh
 	site.batterySocFresh = socFresh && !socFailed
 
 	battery := site.battery

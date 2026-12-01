@@ -1,11 +1,13 @@
 package core
 
 import (
+	"math"
 	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/types"
 	"github.com/evcc-io/evcc/util/config"
+	"github.com/samber/lo"
 )
 
 // batteryPowerExternalTimeout ends an external power setpoint that is not set again, like the external battery mode
@@ -64,7 +66,11 @@ func (site *Site) updateBatteryPower() bool {
 	}
 	site.Unlock()
 
+	// the device's grid charging follows the switch only while the setpoint holds, before the setpoint is written
+	site.updateBatteryGridCharge(power != nil && site.GetBatteryGridCharge())
+
 	if power == nil {
+		site.setBatteryPowerApplied(batteryPowerCap{})
 		if !site.batteryPowerReleased {
 			site.releaseBatteryPower()
 		}
@@ -75,6 +81,48 @@ func (site *Site) updateBatteryPower() bool {
 	site.applyBatteryPower(*power)
 
 	return true
+}
+
+// updateBatteryGridCharge sets the grid charging of the batteries that have one, written on change only. Unknown at
+// startup and after a failed write, it is written in the next cycle.
+func (site *Site) updateBatteryGridCharge(enable bool) {
+	for _, dev := range site.batteryMeters {
+		gc, ok := api.Cap[api.BatteryGridChargeController](dev.Instance())
+		if !ok {
+			continue
+		}
+
+		name := dev.Config().Name
+		val := enable && site.batteryPowerControl(dev)
+
+		site.Lock()
+		applied, known := site.batteryGridChargeApplied[name]
+		site.Unlock()
+
+		if known && applied == val {
+			continue
+		}
+
+		err := gc.SetBatteryGridCharge(val)
+
+		site.Lock()
+		if site.batteryGridChargeApplied == nil {
+			site.batteryGridChargeApplied = make(map[string]bool)
+		}
+		if err == nil {
+			site.batteryGridChargeApplied[name] = val
+		} else {
+			delete(site.batteryGridChargeApplied, name)
+		}
+		site.Unlock()
+
+		if err != nil {
+			site.log.ERROR.Printf("battery %s: grid charge: %v", deviceTitleOrName(dev), err)
+			continue
+		}
+
+		site.log.DEBUG.Printf("battery %s: grid charge %t", deviceTitleOrName(dev), val)
+	}
 }
 
 // releaseBatteryPower hands every controllable battery back to normal, retried each cycle until it succeeds
@@ -127,13 +175,93 @@ func batteryPowerShares(bb []batteryPowerShare, total float64) []float64 {
 	return res
 }
 
-// applyBatteryPower sets the power controlled batteries, each within its limits of this cycle. A battery without
+// reasons a setpoint is capped
+const (
+	batteryCapMax           = "max"           // max charge or discharge power
+	batteryCapGridCharge    = "gridCharge"    // grid charging off: at most the surplus
+	batteryCapGridDischarge = "gridDischarge" // grid discharging off: at most the load
+	batteryCapNoMeasurement = "noMeasurement" // a switch is off and grid or battery power was not read in this cycle
+)
+
+// batteryPowerCap is the setpoint of a cycle as requested and as applied after capping, nil without one
+type batteryPowerCap struct {
+	requested, effective *float64
+	reason               string // empty when not capped
+}
+
+// capBatteryPower caps the setpoint (positive discharges) to the max power and the grid switches. net is grid power
+// plus the power of the batteries under the setpoint as measured in this cycle, the setpoint that keeps the grid at
+// 0, nil when not read. Without it a direction switched off is capped at 0. Both bounds contain 0, the narrower one
+// wins, max on a tie. A limit nil is unknown and does not cap.
+func capBatteryPower(power float64, maxCharge, maxDischarge, net *float64, gridCharge, gridDischarge bool) (float64, string) {
+	low, lowReason := math.Inf(-1), ""
+	if maxCharge != nil {
+		low, lowReason = -*maxCharge, batteryCapMax
+	}
+	if !gridCharge {
+		bound, reason := 0.0, batteryCapNoMeasurement
+		if net != nil {
+			bound, reason = min(0, *net), batteryCapGridCharge
+		}
+		if bound > low {
+			low, lowReason = bound, reason
+		}
+	}
+
+	high, highReason := math.Inf(1), ""
+	if maxDischarge != nil {
+		high, highReason = *maxDischarge, batteryCapMax
+	}
+	if !gridDischarge {
+		bound, reason := 0.0, batteryCapNoMeasurement
+		if net != nil {
+			bound, reason = max(0, *net), batteryCapGridDischarge
+		}
+		if bound < high {
+			high, highReason = bound, reason
+		}
+	}
+
+	switch {
+	case power < low:
+		return low, lowReason
+	case power > high:
+		return high, highReason
+	default:
+		return power, ""
+	}
+}
+
+// setBatteryPowerApplied keeps the setpoint of this cycle for the cycle message and logs a changed cap
+func (site *Site) setBatteryPowerApplied(c batteryPowerCap) {
+	site.Lock()
+	prev := site.batteryPowerApplied.reason
+	site.batteryPowerApplied = c
+	site.Unlock()
+
+	if c.reason != prev {
+		if c.reason != "" {
+			site.log.DEBUG.Printf("battery power: setpoint %.0fW capped at %.0fW (%s)", *c.requested, *c.effective, c.reason)
+		} else if prev != "" {
+			site.log.DEBUG.Println("battery power: setpoint no longer capped")
+		}
+	}
+}
+
+// applyBatteryPower sets the power controlled batteries, each within its limits of this cycle. Before the split the
+// total is capped to their summed max power and the grid switches with this cycle's measurement. A battery without
 // known limits gets no setpoint. Batteries with modes only are left as they are, no mode is written while the
 // setpoint holds.
 func (site *Site) applyBatteryPower(total float64) {
-	devices := site.state().battery.Devices
+	state := site.state()
+	devices := state.battery.Devices
 
-	var bb []batteryPowerShare
+	var (
+		bb                []batteryPowerShare
+		charge, discharge *float64
+		battery           float64
+		fresh             = state.gridFresh
+	)
 	for i, dev := range site.batteryMeters {
 		if !site.batteryPowerControl(dev) {
 			continue
@@ -144,7 +272,27 @@ func (site *Site) applyBatteryPower(total float64) {
 			m = devices[i]
 		}
 		bb = append(bb, batteryPowerShare{dev: dev, charge: m.MaxChargePower, discharge: m.MaxDischargePower})
+
+		if i >= len(state.batteriesFresh) || !state.batteriesFresh[i] {
+			fresh = false
+		}
+		battery += m.Power
+
+		// a battery without known limits gets no setpoint and adds none
+		if m.MaxChargePower != nil && m.MaxDischargePower != nil {
+			charge = new(*m.MaxChargePower + lo.FromPtr(charge))
+			discharge = new(*m.MaxDischargePower + lo.FromPtr(discharge))
+		}
 	}
+
+	var net *float64
+	if fresh {
+		net = new(state.gridPower + battery)
+	}
+
+	requested := total
+	total, reason := capBatteryPower(total, charge, discharge, net, site.GetBatteryGridCharge(), site.GetBatteryGridDischarge())
+	site.setBatteryPowerApplied(batteryPowerCap{requested: &requested, effective: new(total), reason: reason})
 
 	if site.batteryModeApplied == nil {
 		site.batteryModeApplied = make(map[string]api.BatteryMode)

@@ -323,6 +323,8 @@ export interface State {
   batteryDischargeControl?: boolean;
   /** Home battery is allowed to discharge to the grid (experimental). */
   batteryGridDischarge?: boolean;
+  /** An external battery power setpoint may charge the home battery from the grid. */
+  batteryGridCharge?: boolean;
   /** Solar forecast is adjusted to real production data (experimental). */
   solarAdjusted?: boolean;
   /** Price or emission limit for charging the home battery from grid. */
@@ -1318,6 +1320,16 @@ export interface Cycle {
   maxChargePower?: number;
   /** Summed max discharge power in W of the batteries with a power setpoint. */
   maxDischargePower?: number;
+  /** External battery power setpoint in W of this cycle, positive discharges. */
+  batteryPowerRequested?: number;
+  /** Setpoint in W as applied after capping, before the split over the batteries. */
+  batteryPowerEffective?: number;
+  /** Why the setpoint was capped: max, gridCharge, gridDischarge or noMeasurement. Left out when not capped. */
+  batteryPowerCapReason?: string;
+  /** An external battery power setpoint may charge from the grid. */
+  batteryGridCharge: boolean;
+  /** Home battery is allowed to discharge to the grid. */
+  batteryGridDischarge: boolean;
 }
 
 /** Measurement data of a single home battery meter. */

@@ -1,11 +1,15 @@
 package core
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/evcc-io/evcc/api"
+	"github.com/evcc-io/evcc/core/keys"
 	"github.com/evcc-io/evcc/core/types"
+	"github.com/evcc-io/evcc/db"
+	"github.com/evcc-io/evcc/db/settings"
 	"github.com/evcc-io/evcc/util"
 	"github.com/evcc-io/evcc/util/config"
 	"github.com/stretchr/testify/assert"
@@ -35,8 +39,9 @@ func powerBatteryMock(ctrl *gomock.Controller) powerBattery {
 	return b
 }
 
+// powerSite has both grid switches on, only the max power caps the setpoint
 func powerSite(batteries ...api.Meter) *Site {
-	site := &Site{log: util.NewLogger("foo")}
+	site := &Site{log: util.NewLogger("foo"), batteryGridCharge: true, batteryGridDischarge: true}
 	for i, b := range batteries {
 		site.batteryMeters = append(site.batteryMeters, config.NewStaticDevice(config.Named{Name: string(rune('a' + i))}, b))
 	}
@@ -202,4 +207,287 @@ func TestBatteryTimeoutTooShort(t *testing.T) {
 	// refreshed once per cycle
 	refresher.EXPECT().RefreshBattery().Times(1)
 	site.refreshBatteries()
+}
+
+// TestCapBatteryPower runs the cap table of the contract: max 5000 W each way, measurement read in this cycle unless
+// said otherwise. Signs: setpoint and battery positive discharge, grid positive imports.
+func TestCapBatteryPower(t *testing.T) {
+	const on, off = true, false
+	read := func(f float64) *float64 { return &f }
+
+	for _, tc := range []struct {
+		name              string
+		charge, discharge bool
+		grid, battery     *float64 // nil = not read in this cycle
+		power, effective  float64
+		reason            string
+	}{
+		{"charge off: surplus", off, on, read(-3000), read(0), -5000, -3000, batteryCapGridCharge},
+		{"charge off: import", off, on, read(800), read(0), -2000, 0, batteryCapGridCharge},
+		{"charge off: surplus plus charging", off, on, read(-500), read(-2000), -4000, -2500, batteryCapGridCharge},
+		{"charge on", on, on, read(800), read(0), -5000, -5000, ""},
+		{"discharge off: load", on, off, read(1000), read(3000), 6000, 4000, batteryCapGridDischarge},
+		{"discharge off: load drop", on, off, read(-2000), read(3000), 3000, 1000, batteryCapGridDischarge},
+		{"discharge off: export", on, off, read(-1000), read(0), 2000, 0, batteryCapGridDischarge},
+		{"discharge on", on, on, read(-1000), read(0), 2000, 2000, ""},
+		{"both off: max narrower", off, off, read(20000), read(0), 8000, 5000, batteryCapMax},
+		{"discharge off: max narrower than load", on, off, read(9000), read(0), 8000, 5000, batteryCapMax},
+		{"discharge off: load narrower than max", on, off, read(3000), read(0), 8000, 3000, batteryCapGridDischarge},
+		{"tie: max", on, off, read(5000), read(0), 8000, 5000, batteryCapMax},
+		{"0 W never capped", off, off, read(1234), read(-500), 0, 0, ""},
+		{"0 W never capped, not read", off, off, nil, nil, 0, 0, ""},
+		{"grid not read", off, on, nil, read(1000), -2000, 0, batteryCapNoMeasurement},
+		{"battery not read", on, off, read(4000), nil, 3000, 0, batteryCapNoMeasurement},
+		{"not read, direction on", off, on, nil, read(0), 3000, 3000, ""},
+		{"not read, max", on, off, read(4000), nil, -8000, -5000, batteryCapMax},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			b := powerBatteryMock(ctrl)
+
+			site := powerSite(b.meter)
+			site.batteryGridCharge, site.batteryGridDischarge = tc.charge, tc.discharge
+			site.batteryPowerReleased = true
+
+			m := limits(5000, 5000)
+			if tc.grid != nil {
+				site.gridFresh, site.gridPower = true, *tc.grid
+			}
+			site.batteriesFresh = []bool{tc.battery != nil}
+			if tc.battery != nil {
+				m.Power = *tc.battery
+			}
+			site.battery.Devices = []types.Measurement{m}
+
+			require.NoError(t, site.SetBatteryPowerExternal(new(tc.power)))
+			b.power.EXPECT().SetBatteryPower(tc.effective).Times(1)
+			assert.True(t, site.updateBatteryPower())
+
+			applied := site.batteryPowerApplied
+			require.NotNil(t, applied.requested)
+			assert.Equal(t, tc.power, *applied.requested)
+			assert.Equal(t, tc.effective, *applied.effective)
+			assert.Equal(t, tc.reason, applied.reason)
+		})
+	}
+}
+
+// TestCapBatteryPowerWithoutGridMeter guards that a site without grid meter, its grid power estimated, caps every
+// direction switched off at 0
+func TestCapBatteryPowerWithoutGridMeter(t *testing.T) {
+	for _, power := range []float64{3000, -3000} {
+		ctrl := gomock.NewController(t)
+		b := powerBatteryMock(ctrl)
+
+		site := powerSite(b.meter)
+		site.batteryGridCharge, site.batteryGridDischarge = false, false
+		site.batteryPowerReleased = true
+		site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+		site.batteriesFresh = []bool{true}
+
+		require.NoError(t, site.updateGridMeter())
+		site.gridPower = 3000 // estimated
+
+		require.NoError(t, site.SetBatteryPowerExternal(new(power)))
+		b.power.EXPECT().SetBatteryPower(0.0).Times(1)
+		assert.True(t, site.updateBatteryPower())
+		assert.Equal(t, batteryCapNoMeasurement, site.batteryPowerApplied.reason)
+	}
+}
+
+// TestCapBatteryPowerTwoBatteries guards that the total is capped before the split: the battery without known
+// limits gets no setpoint and the sum stays within the cap
+func TestCapBatteryPowerTwoBatteries(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	a, b := powerBatteryMock(ctrl), powerBatteryMock(ctrl)
+
+	site := powerSite(a.meter, b.meter)
+	site.batteryGridDischarge = false
+	site.batteryPowerReleased = true
+	site.gridFresh, site.gridPower = true, 4000
+	site.batteriesFresh = []bool{true, true}
+	site.battery.Devices = []types.Measurement{limits(5000, 5000), {}}
+
+	require.NoError(t, site.SetBatteryPowerExternal(new(6000.0)))
+	a.power.EXPECT().SetBatteryPower(2000.0).Times(1)
+	assert.True(t, site.updateBatteryPower())
+
+	assert.Equal(t, 4000.0, *site.batteryPowerApplied.effective)
+	assert.Equal(t, batteryCapGridDischarge, site.batteryPowerApplied.reason)
+}
+
+// TestBatteryPowerNoCapWithoutSetpoint guards that without a setpoint nothing is capped or reported
+func TestBatteryPowerNoCapWithoutSetpoint(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	b := powerBatteryMock(ctrl)
+
+	site := powerSite(b.meter)
+	site.batteryGridCharge, site.batteryGridDischarge = false, false
+	site.batteryPowerReleased = true
+
+	assert.False(t, site.updateBatteryPower())
+	assert.Equal(t, batteryPowerCap{}, site.batteryPowerApplied)
+}
+
+// cleanSwitchSettings removes the switches persisted by a test, from the settings only: another test may have left a
+// database without them
+func cleanSwitchSettings(t *testing.T) {
+	t.Helper()
+
+	instance := db.Instance
+	db.Instance = nil
+
+	clean := func() {
+		require.NoError(t, settings.Delete(keys.BatteryGridCharge))
+		require.NoError(t, settings.Delete(keys.BatteryGridDischarge))
+	}
+	clean()
+
+	t.Cleanup(func() {
+		clean()
+		db.Instance = instance
+	})
+}
+
+type gridChargeBattery struct {
+	powerBattery
+	grid *api.MockBatteryGridChargeController
+}
+
+func gridChargeBatteryMock(ctrl *gomock.Controller) gridChargeBattery {
+	b := gridChargeBattery{powerBattery: powerBatteryMock(ctrl), grid: api.NewMockBatteryGridChargeController(ctrl)}
+	b.meter = &struct {
+		api.Meter
+		api.BatteryController
+		api.BatteryPowerController
+		api.BatteryGridChargeController
+	}{
+		BatteryController:           b.mode,
+		BatteryPowerController:      b.power,
+		BatteryGridChargeController: b.grid,
+	}
+	return b
+}
+
+// TestBatteryGridChargeDevice guards the device's grid charging: enabled while a setpoint holds and grid charging is
+// on, written before the setpoint and on change only, disabled once on switch off, release, expiry and at startup,
+// retried in the next cycle after a failed write
+func TestBatteryGridChargeDevice(t *testing.T) {
+	cleanSwitchSettings(t)
+	ctrl := gomock.NewController(t)
+	b := gridChargeBatteryMock(ctrl)
+
+	site := powerSite(b.meter)
+	site.batteryGridCharge = false
+	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteriesFresh = []bool{true}
+	site.gridFresh, site.gridPower = true, 0
+	site.checkBatteryTimeouts(10 * time.Second)
+
+	// startup: disabled once, then back to normal
+	gomock.InOrder(
+		b.grid.EXPECT().SetBatteryGridCharge(false).Times(1),
+		b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1),
+	)
+	assert.False(t, site.updateBatteryPower())
+	assert.False(t, site.updateBatteryPower())
+
+	// grid charging on, the setpoint begins: enabled before it is written
+	require.NoError(t, site.SetBatteryGridCharge(true))
+	require.NoError(t, site.SetBatteryPowerExternal(new(-2000.0)))
+	gomock.InOrder(
+		b.grid.EXPECT().SetBatteryGridCharge(true).Times(1),
+		b.power.EXPECT().SetBatteryPower(-2000.0).Times(1),
+	)
+	assert.True(t, site.updateBatteryPower())
+
+	// no more writes, not on a sign change either
+	for _, p := range []float64{-1000, 1000, 0, -3000} {
+		require.NoError(t, site.SetBatteryPowerExternal(new(p)))
+		b.power.EXPECT().SetBatteryPower(p).Times(1)
+		assert.True(t, site.updateBatteryPower())
+	}
+
+	// switched off: disabled once, the cap carries the rest
+	require.NoError(t, site.SetBatteryGridCharge(false))
+	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
+	b.power.EXPECT().SetBatteryPower(0.0).Times(2)
+	assert.True(t, site.updateBatteryPower())
+	assert.True(t, site.updateBatteryPower())
+
+	// on again, then released: disabled once
+	require.NoError(t, site.SetBatteryGridCharge(true))
+	b.grid.EXPECT().SetBatteryGridCharge(true).Times(1)
+	b.power.EXPECT().SetBatteryPower(-3000.0).Times(1)
+	assert.True(t, site.updateBatteryPower())
+
+	require.NoError(t, site.SetBatteryPowerExternal(nil))
+	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
+	b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1)
+	assert.False(t, site.updateBatteryPower())
+	assert.False(t, site.updateBatteryPower())
+
+	// expiry: disabled once
+	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
+	b.grid.EXPECT().SetBatteryGridCharge(true).Times(1)
+	b.power.EXPECT().SetBatteryPower(-1000.0).Times(1)
+	assert.True(t, site.updateBatteryPower())
+
+	site.batteryPowerExternalTimer = time.Now().Add(-batteryPowerExternalTimeout - time.Second)
+	b.grid.EXPECT().SetBatteryGridCharge(false).Times(1)
+	b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1)
+	assert.False(t, site.updateBatteryPower())
+	assert.False(t, site.updateBatteryPower())
+
+	// a failed write is retried in the next cycle, the setpoint is written anyway
+	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
+	gomock.InOrder(
+		b.grid.EXPECT().SetBatteryGridCharge(true).Return(errors.New("timeout")).Times(1),
+		b.grid.EXPECT().SetBatteryGridCharge(true).Times(1),
+	)
+	b.power.EXPECT().SetBatteryPower(-1000.0).Times(3)
+	assert.True(t, site.updateBatteryPower())
+	assert.True(t, site.updateBatteryPower())
+	assert.True(t, site.updateBatteryPower())
+}
+
+// TestBatteryGridSwitchesRestore guards that after a restart the switches are off unless stored, and stored ones
+// are restored
+func TestBatteryGridSwitchesRestore(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	b := powerBatteryMock(ctrl)
+
+	cleanSwitchSettings(t)
+
+	site := powerSite(b.meter)
+	site.batteryGridCharge, site.batteryGridDischarge = false, false
+	require.NoError(t, site.restoreBatteryGridSwitches())
+	assert.False(t, site.GetBatteryGridCharge())
+	assert.False(t, site.GetBatteryGridDischarge())
+
+	require.NoError(t, site.SetBatteryGridCharge(true))
+	require.NoError(t, site.SetBatteryGridDischarge(true))
+
+	restarted := powerSite(b.meter)
+	restarted.batteryGridCharge, restarted.batteryGridDischarge = false, false
+	require.NoError(t, restarted.restoreBatteryGridSwitches())
+	assert.True(t, restarted.GetBatteryGridCharge())
+	assert.True(t, restarted.GetBatteryGridDischarge())
+}
+
+// TestBatteryGridChargeSetpointOnly guards that a battery with a power setpoint only enables the switches
+func TestBatteryGridChargeSetpointOnly(t *testing.T) {
+	cleanSwitchSettings(t)
+	ctrl := gomock.NewController(t)
+
+	site := powerSite(&struct {
+		api.Meter
+		api.BatteryPowerController
+	}{BatteryPowerController: api.NewMockBatteryPowerController(ctrl)})
+
+	assert.True(t, site.hasBatteryControl())
+	assert.NoError(t, site.SetBatteryGridCharge(true))
+	assert.NoError(t, site.SetBatteryGridDischarge(true))
+
+	assert.ErrorIs(t, powerSite().SetBatteryGridCharge(true), ErrBatteryControlNotAvailable)
 }

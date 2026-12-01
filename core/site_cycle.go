@@ -13,7 +13,8 @@ import (
 // by one arrive in any order and may mix two cycles, these belong together. Signs as everywhere in evcc: grid power
 // positive imports, battery power positive discharges. A value not read in this cycle is left out, never replaced
 // by an old one or 0; a NaN marker of the device counts as not read where the template says so. The counter counts
-// sent messages only, the time tells how fresh one is. A site without grid meter never sends.
+// sent messages only, the time tells how fresh one is. A site without grid meter never sends. The battery power
+// setpoint of this cycle is left out without one, its cap reason when not capped; the grid switches are always sent.
 type cycleState struct {
 	Cycle             uint64    `json:"cycle"`
 	Time              time.Time `json:"time"`
@@ -22,6 +23,12 @@ type cycleState struct {
 	BatterySoc        *float64  `json:"batterySoc,omitempty"`        // all batteries' soc read in this cycle
 	MaxChargePower    *float64  `json:"maxChargePower,omitempty"`    // sum over the power controlled batteries, as capped
 	MaxDischargePower *float64  `json:"maxDischargePower,omitempty"` // in this cycle, positive
+
+	BatteryPowerRequested *float64 `json:"batteryPowerRequested,omitempty"` // external setpoint, positive discharges
+	BatteryPowerEffective *float64 `json:"batteryPowerEffective,omitempty"` // as capped before the split
+	BatteryPowerCapReason string   `json:"batteryPowerCapReason,omitempty"` // max, gridCharge, gridDischarge, noMeasurement
+	BatteryGridCharge     bool     `json:"batteryGridCharge"`
+	BatteryGridDischarge  bool     `json:"batteryGridDischarge"`
 }
 
 // MarshalBytes publishes the cycle as one MQTT message
@@ -38,11 +45,19 @@ func (site *Site) cycleMessage(now time.Time) (cycleState, bool) {
 		return cycleState{}, false
 	}
 
+	site.RLock()
+	applied := site.batteryPowerApplied
 	res := cycleState{
-		Time:         now,
-		GridPower:    state.gridPower,
-		BatteryPower: state.battery.Power,
+		Time:                  now,
+		GridPower:             state.gridPower,
+		BatteryPower:          state.battery.Power,
+		BatteryPowerRequested: applied.requested,
+		BatteryPowerEffective: applied.effective,
+		BatteryPowerCapReason: applied.reason,
+		BatteryGridCharge:     site.batteryGridCharge,
+		BatteryGridDischarge:  site.batteryGridDischarge,
 	}
+	site.RUnlock()
 
 	// the summed soc counts a battery without soc as 0
 	if site.batteryConfigured() && state.batterySocFresh && len(state.battery.Devices) == len(site.batteryMeters) &&

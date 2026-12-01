@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestGuardConfig guards S2.0: the guard is on for every circuit with a meter unless switched off with false, a
+// TestGuardConfig guards that the guard is on for every circuit with a meter unless switched off with false, a
 // circuit without meter has none, single settings override the defaults
 func TestGuardConfig(t *testing.T) {
 	def := DefaultGuardConfig()

@@ -15,7 +15,7 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-// cycleGolden is the cycle message of the contract with an external controller: topic <root>/site/cycle, one JSON
+// cycleGolden is the cycle message as an external controller reads it: topic <root>/site/cycle, one JSON
 // object, byte for byte. gridPower W, positive imports; batteryPower W, positive discharges; batterySoc % only when
 // read in this cycle; maxChargePower/maxDischargePower W, positive, summed over the batteries with a power setpoint as
 // capped in this cycle, left out when one is unknown; batteryPowerRequested/batteryPowerEffective W, the external

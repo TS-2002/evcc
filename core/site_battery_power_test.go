@@ -282,7 +282,7 @@ func TestBatteryTimeoutTooShort(t *testing.T) {
 	site.refreshBatteries()
 }
 
-// TestCapBatteryPower runs the cap table of the contract: max 5000 W each way, measurement read in this cycle unless
+// TestCapBatteryPower runs the cap table: max 5000 W each way, measurement read in this cycle unless
 // said otherwise. Signs: setpoint and battery positive discharge, grid positive imports.
 func TestCapBatteryPower(t *testing.T) {
 	const on, off = true, false

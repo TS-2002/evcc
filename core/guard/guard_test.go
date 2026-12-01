@@ -231,7 +231,7 @@ func powerBattery(t *testing.T, name string, measured, written float64) (Battery
 	return Battery{Name: name, Title: name, Meter: fb, Writer: w}, fb
 }
 
-// TestGuardImport guards S2.3: import over limit × 1.1 moves the setpoint by the excess to the limit, at once, through
+// TestGuardImport guards that import over limit × 1.1 moves the setpoint by the excess to the limit, at once, through
 // the battery's write path
 func TestGuardImport(t *testing.T) {
 	bat, fb := powerBattery(t, "bat", -5000, -5000)
@@ -255,7 +255,7 @@ func TestGuardImport(t *testing.T) {
 	assert.Equal(t, "import", st.Last.Direction)
 }
 
-// TestGuardMargin guards S2.2: within the margin the guard leaves it to the cycle, for power, current and export
+// TestGuardMargin guards that within the margin the guard leaves it to the cycle, for power, current and export
 func TestGuardMargin(t *testing.T) {
 	signed := func(power float64, i, p [3]float64) api.Meter {
 		return &phaseMeter{currentMeter: &currentMeter{fakeMeter: &fakeMeter{power: power}, i: i}, p: p}
@@ -395,7 +395,7 @@ func TestGuardUnsignedCurrent(t *testing.T) {
 	}
 }
 
-// TestGuardExport guards S2.3: export over limit × 1.1 lowers the discharge, never to charging
+// TestGuardExport guards that export over limit × 1.1 lowers the discharge, never to charging
 func TestGuardExport(t *testing.T) {
 	m := &fakeMeter{power: -7000}
 	bat, fb := powerBattery(t, "bat", 3000, 3000)
@@ -416,7 +416,7 @@ func TestGuardExport(t *testing.T) {
 	assert.Equal(t, []float64{2000, 0}, overrides)
 }
 
-// TestGuardNeverRaises guards G3: whatever is measured, no write moves a battery towards more load
+// TestGuardNeverRaises guards that whatever is measured, no write moves a battery towards more load
 func TestGuardNeverRaises(t *testing.T) {
 	for _, power := range []float64{-20000, -8000, -6600, 0, 6600, 11001, 12000, 30000} {
 		for _, measured := range []float64{-8000, -3000, 0, 3000, 8000} {
@@ -440,7 +440,7 @@ func TestGuardNeverRaises(t *testing.T) {
 	}
 }
 
-// TestGuardModeBattery guards S2.3.2: a mode against the direction is released to normal, the excess the setpoints
+// TestGuardModeBattery guards that a mode against the direction is released to normal, the excess the setpoints
 // do not cover. A battery evcc never set or one in normal controls itself.
 func TestGuardModeBattery(t *testing.T) {
 	for _, tc := range []struct {
@@ -478,7 +478,7 @@ func TestGuardModeBattery(t *testing.T) {
 	}
 }
 
-// TestGuardSetpointFirst guards F2: what the setpoint battery covers does not release the mode battery
+// TestGuardSetpointFirst guards that what the setpoint battery covers does not release the mode battery
 func TestGuardSetpointFirst(t *testing.T) {
 	bat, fp := powerBattery(t, "power", -5000, -5000)
 
@@ -497,7 +497,7 @@ func TestGuardSetpointFirst(t *testing.T) {
 	assert.Empty(t, modes)
 }
 
-// TestGuardNormalLeftAlone guards G2: a battery whose setpoint ended, now normal, is not written by the guard
+// TestGuardNormalLeftAlone guards that a battery whose setpoint ended, now normal, is not written by the guard
 func TestGuardNormalLeftAlone(t *testing.T) {
 	bat, fb := powerBattery(t, "bat", -5000, -5000)
 	require.NoError(t, bat.Writer.SetBatteryMode(api.BatteryNormal))
@@ -511,7 +511,7 @@ func TestGuardNormalLeftAlone(t *testing.T) {
 	assert.Empty(t, modes)
 }
 
-// TestGuardTree guards S3: parent and child both over the limit lower the battery once, by the larger requirement
+// TestGuardTree guards that parent and child both over the limit lower the battery once, by the larger requirement
 func TestGuardTree(t *testing.T) {
 	bat, fb := powerBattery(t, "bat", -5000, -5000)
 
@@ -533,7 +533,7 @@ func TestGuardTree(t *testing.T) {
 	}
 }
 
-// TestGuardUnmeasuredBattery guards G2: a setpoint battery that cannot be read is released, never moved blind, and
+// TestGuardUnmeasuredBattery guards that a setpoint battery that cannot be read is released, never moved blind, and
 // its hanging read does not keep the release from being tried
 func TestGuardUnmeasuredBattery(t *testing.T) {
 	bat, fb := powerBattery(t, "bat", -5000, -5000)
@@ -553,7 +553,7 @@ func TestGuardUnmeasuredBattery(t *testing.T) {
 	assert.True(t, iv.Normal())
 }
 
-// TestGuardHangingDevice guards S2.3: a device that hangs on writing does not hold up the others, and the cycle's
+// TestGuardHangingDevice guards that a device that hangs on writing does not hold up the others, and the cycle's
 // write to it waits for the guard's instead of interleaving (M1)
 func TestGuardHangingDevice(t *testing.T) {
 	a, fa := powerBattery(t, "a", -5000, -5000)
@@ -596,7 +596,7 @@ func TestGuardHangingDevice(t *testing.T) {
 	assert.Equal(t, []float64{-4000, -4000}, fa.setpoints, "the guard's write, then the cycle's: it does not raise during the hold")
 }
 
-// TestGuardBlind guards S2.5: no circuit measurement for longer than the timeout releases the batteries to normal,
+// TestGuardBlind guards that no circuit measurement for longer than the timeout releases the batteries to normal,
 // once, and keeps them released while blind
 func TestGuardBlind(t *testing.T) {
 	m := &fakeMeter{err: errors.New("timeout")}
@@ -632,7 +632,7 @@ func TestGuardBlind(t *testing.T) {
 	assert.False(t, st.Blind)
 }
 
-// TestGuardHangingMeter guards S2.1: a hanging circuit meter delays no tick beyond the device timeout and makes the
+// TestGuardHangingMeter guards that a hanging circuit meter delays no tick beyond the device timeout and makes the
 // guard blind, a hanging read is not started twice
 func TestGuardHangingMeter(t *testing.T) {
 	hang := make(chan struct{})
@@ -649,7 +649,7 @@ func TestGuardHangingMeter(t *testing.T) {
 	assert.Equal(t, []api.BatteryMode{api.BatteryNormal}, modes)
 }
 
-// TestGuardConcurrentRead guards S4: the guard reads a meter while the cycle reads it
+// TestGuardConcurrentRead guards that the guard reads a meter while the cycle reads it
 func TestGuardConcurrentRead(t *testing.T) {
 	m := &phaseMeter{currentMeter: &currentMeter{fakeMeter: &fakeMeter{power: 5000}, i: [3]float64{8, 8, 8}}, p: [3]float64{1700, 1700, 1600}}
 	bat, _ := powerBattery(t, "bat", -1000, -1000)
@@ -670,7 +670,7 @@ func TestGuardConcurrentRead(t *testing.T) {
 	<-done
 }
 
-// TestInterventionBound guards S2.4: during the hold no write moves a battery against the guard
+// TestInterventionBound guards that during the hold no write moves a battery against the guard
 func TestInterventionBound(t *testing.T) {
 	imp := Intervention{Direction: Import, Power: new(-3000.0)}
 	assert.Equal(t, -3000.0, imp.Bound(-5000))
@@ -720,7 +720,7 @@ func TestWriterBoundsAtWriteTime(t *testing.T) {
 	assert.Equal(t, []api.BatteryMode{api.BatteryNormal, api.BatteryDischarge}, fb.modes)
 }
 
-// TestWriterReleasedNoSetpoint guards G2: a battery the guard released gets no setpoint from the cycle during the
+// TestWriterReleasedNoSetpoint guards that a battery the guard released gets no setpoint from the cycle during the
 // hold, also when the release lands between the cycle's takeover and its write
 func TestWriterReleasedNoSetpoint(t *testing.T) {
 	fb := &fakeBattery{}
@@ -741,7 +741,7 @@ func TestWriterReleasedNoSetpoint(t *testing.T) {
 	assert.Equal(t, []api.BatteryMode{api.BatteryNormal}, fb.modes)
 }
 
-// TestInterventionHold guards S2.4: an intervention ends after the hold
+// TestInterventionHold guards that an intervention ends after the hold
 func TestInterventionHold(t *testing.T) {
 	bat, _ := powerBattery(t, "bat", -5000, -5000)
 	g := newSimpleGuard(t, &fakeMeter{power: 11500}, bat)
@@ -789,7 +789,7 @@ func TestGuardDecoratedBattery(t *testing.T) {
 	assert.Equal(t, []float64{-3500}, overrides)
 }
 
-// TestGuardRunWithinTwoTicks guards the acceptance of S2.1: the loop alone, without any control cycle, lowers a
+// TestGuardRunWithinTwoTicks guards that the loop alone, without any control cycle, lowers a
 // circuit 15 % over the limit within two ticks (≤ 10 s)
 func TestGuardRunWithinTwoTicks(t *testing.T) {
 	bat, fb := powerBattery(t, "bat", -5000, -5000)

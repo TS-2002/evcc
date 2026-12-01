@@ -82,23 +82,29 @@ func (site *Site) checkGridMeterPowerControl() []string {
 	return res
 }
 
+// expireBatteryPowerExternal ends the external power setpoint on the first update more than a minute after the
+// last call
+func (site *Site) expireBatteryPowerExternal() {
+	site.Lock()
+	defer site.Unlock()
+
+	if site.batteryPowerExternal != nil && time.Since(site.batteryPowerExternalTimer) > batteryPowerExternalTimeout {
+		site.log.DEBUG.Println("external battery power expired")
+		site.setBatteryPowerExternal(nil)
+	}
+}
+
 // updateBatteryPower applies the external power setpoint and reports whether it holds. Without one, after expiry,
 // release or at startup, the power controlled batteries are handed back to normal once.
 func (site *Site) updateBatteryPower() bool {
-	site.Lock()
-	power := site.batteryPowerExternal
-	if power != nil && time.Since(site.batteryPowerExternalTimer) > batteryPowerExternalTimeout {
-		site.log.DEBUG.Println("external battery power expired")
-		site.setBatteryPowerExternal(nil)
-		power = nil
-	}
-	site.Unlock()
+	site.expireBatteryPowerExternal()
+	power := site.GetBatteryPowerExternal()
 
 	// the device's grid charging follows the switch only while the setpoint holds: enabled before the setpoint is
 	// written, disabled after the handback, whose mode write makes it unknown
 	if power == nil {
 		site.setBatteryPowerApplied(batteryPowerCap{})
-		if !site.batteryPowerReleased {
+		if !site.batteryPowerReleased && !site.handBatteryPowerToMode() {
 			site.releaseBatteryPower()
 		}
 		site.updateBatteryGridCharge(false)
@@ -175,6 +181,23 @@ func (site *Site) updateBatteryGridCharge(enable bool) {
 		}
 		site.log.DEBUG.Printf("battery %s: grid charge %t", deviceTitleOrName(dev), val)
 	}
+}
+
+// handBatteryPowerToMode leaves the batteries to a pending external mode, which replaces the setpoint: the mode is
+// written in the same cycle instead of normal first. The site mode becomes unknown, so the external mode is written
+// even if it equals the mode before the setpoint, and retried until it succeeds.
+func (site *Site) handBatteryPowerToMode() bool {
+	site.Lock()
+	defer site.Unlock()
+
+	if site.batteryModeExternal == api.BatteryUnknown {
+		return false
+	}
+
+	site.setBatteryMode(api.BatteryUnknown)
+	site.batteryPowerReleased = true
+
+	return true
 }
 
 // releaseBatteryPower hands every controllable battery back to normal, retried each cycle until it succeeds

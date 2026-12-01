@@ -167,6 +167,76 @@ func TestBatteryPowerModeReplacesSetpoint(t *testing.T) {
 	assert.NotNil(t, site.GetBatteryPowerExternal())
 }
 
+// batteryCycle runs the battery part of a control cycle: the setpoint, or the modes without one
+func batteryCycle(site *Site) {
+	if !site.updateBatteryPower() {
+		site.updateBatteryMode(false, false, api.Rate{})
+	}
+}
+
+// an external mode set after a setpoint held longer than the mode timeout expires as well
+func TestBatteryPowerThenModeExpires(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	b := powerBatteryMock(ctrl)
+
+	site := powerSite(b.meter)
+	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteryPowerReleased = true
+
+	require.NoError(t, site.SetBatteryModeExternal(api.BatteryHoldDischarge))
+	b.mode.EXPECT().SetBatteryMode(api.BatteryHoldDischarge).Times(1)
+	batteryCycle(site)
+
+	// the setpoint replaces the mode and is held for longer than the mode timeout
+	require.NoError(t, site.SetBatteryPowerExternal(new(1000.0)))
+	b.power.EXPECT().SetBatteryPower(1000.0).Times(1)
+	batteryCycle(site)
+
+	site.batteryModeExternalTimer = site.batteryModeExternalTimer.Add(-time.Hour)
+	require.NoError(t, site.SetBatteryPowerExternal(new(1000.0)))
+	b.power.EXPECT().SetBatteryPower(1000.0).Times(1)
+	batteryCycle(site)
+
+	// a new mode replaces the setpoint, written once without normal before
+	require.NoError(t, site.SetBatteryModeExternal(api.BatteryHoldDischarge))
+	b.mode.EXPECT().SetBatteryMode(api.BatteryHoldDischarge).Times(1)
+	batteryCycle(site)
+	batteryCycle(site)
+	assert.Equal(t, api.BatteryHoldDischarge, site.GetBatteryMode())
+
+	// the client stops calling: the mode expires and the battery returns to normal
+	site.batteryModeExternalTimer = site.batteryModeExternalTimer.Add(-time.Hour)
+	b.mode.EXPECT().SetBatteryMode(api.BatteryNormal).Times(1)
+	batteryCycle(site)
+	batteryCycle(site)
+
+	assert.Equal(t, api.BatteryUnknown, site.GetBatteryModeExternal())
+	assert.Equal(t, api.BatteryNormal, site.GetBatteryMode())
+	assert.True(t, site.batteryModeExternalTimer.IsZero())
+}
+
+// a failed mode write after a setpoint is retried, the battery is not handed back to normal in between
+func TestBatteryPowerToModeRetried(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	b := powerBatteryMock(ctrl)
+
+	site := powerSite(b.meter)
+	site.battery.Devices = []types.Measurement{limits(5000, 5000)}
+	site.batteryPowerReleased = true
+
+	require.NoError(t, site.SetBatteryPowerExternal(new(-1000.0)))
+	b.power.EXPECT().SetBatteryPower(-1000.0).Times(1)
+	batteryCycle(site)
+
+	require.NoError(t, site.SetBatteryModeExternal(api.BatteryCharge))
+	b.mode.EXPECT().SetBatteryMode(api.BatteryCharge).Return(errors.New("offline")).Times(1)
+	batteryCycle(site)
+
+	b.mode.EXPECT().SetBatteryMode(api.BatteryCharge).Times(1)
+	batteryCycle(site)
+	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
+}
+
 func TestBatteryPowerNotAvailable(t *testing.T) {
 	ctrl := gomock.NewController(t)
 

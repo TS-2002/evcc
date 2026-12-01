@@ -262,21 +262,88 @@ const (
 type batteryPowerCap struct {
 	requested, effective *float64
 	reason               string // empty when not capped
+	written              bool   // every power controlled battery took its share
 }
 
-// capBatteryPower caps the setpoint (positive discharges) to the max power and the grid switches. net is grid power
-// plus the power of the batteries under the setpoint as measured in this cycle, the setpoint that keeps the grid at
-// 0, nil when not read. Without it a direction switched off is capped at 0. Both bounds contain 0, the narrower one
-// wins, max on a tie. A limit nil is unknown and does not cap.
-func capBatteryPower(power float64, maxCharge, maxDischarge, net *float64, gridCharge, gridDischarge bool) (float64, string) {
+const (
+	// batteryPowerDeadband is the grid power around 0 that leaves a capped setpoint where it is, and the change of
+	// an uncapped setpoint that is not written
+	batteryPowerDeadband = 50.0
+	// batteryPowerRaise is the share of the remaining grid power by which a cap is moved away from 0 per cycle,
+	// towards 0 it moves by all of it
+	batteryPowerRaise = 0.5
+	// batteryPowerTracking is the share of the setpoint the battery may lag behind while a cap is moved away from 0
+	batteryPowerTracking = 0.1
+)
+
+// batteryPowerBalance is this cycle's measurement for the grid switches' cap. prev is the setpoint applied in the
+// last cycle, nil at the start of a setpoint or after a failed write.
+type batteryPowerBalance struct {
+	grid, battery float64 // grid power, power of the batteries under the setpoint
+	prev          *float64
+}
+
+// bound returns the cap of a direction switched off: the discharge that keeps the grid from exporting, or with
+// charge the charge that keeps it from importing, 0 or more each.
+//
+// Without a previous setpoint it is grid plus battery power. The battery's measurement may lag the grid's by a cycle
+// though, which makes that bound alternate between 0 and the setpoint. Afterwards the bound follows the previous
+// setpoint by this cycle's grid power instead: towards 0 by all of it, away from 0 by half of it, and not away from
+// 0 while the battery does not deliver the previous setpoint, so that a battery held back by itself does not wind up
+// the bound. Within the deadband it stays, or moves to the battery's power when that is less.
+func (b batteryPowerBalance) bound(charge bool) float64 {
+	limit := func(v float64) float64 {
+		if charge {
+			return min(0, v)
+		}
+		return max(0, v)
+	}
+
+	if b.prev == nil {
+		return limit(b.grid + b.battery)
+	}
+
+	prev, grid := *b.prev, b.grid
+	tolerance := max(batteryPowerDeadband, batteryPowerTracking*math.Abs(prev))
+
+	// towards 0 is less discharge on export or less charge on import
+	towards := grid < 0
+	lag := prev - b.battery
+	if charge {
+		towards, lag = grid > 0, -lag
+	}
+
+	switch {
+	case math.Abs(grid) < batteryPowerDeadband:
+		// balanced: the battery's own power when it delivers less than the setpoint, the nearer to 0
+		if lag > tolerance {
+			if charge {
+				return limit(max(prev, b.grid+b.battery))
+			}
+			return limit(min(prev, b.grid+b.battery))
+		}
+		return limit(prev)
+	case towards:
+		return limit(prev + grid)
+	case lag > tolerance:
+		return limit(prev)
+	default:
+		return limit(prev + batteryPowerRaise*grid)
+	}
+}
+
+// capBatteryPower caps the setpoint (positive discharges) to the max power and the grid switches. bal is this cycle's
+// measurement, nil when grid or battery power was not read: then a direction switched off is capped at 0. Both
+// bounds contain 0, the narrower one wins, max on a tie. A limit nil is unknown and does not cap.
+func capBatteryPower(power float64, maxCharge, maxDischarge *float64, bal *batteryPowerBalance, gridCharge, gridDischarge bool) (float64, string) {
 	low, lowReason := math.Inf(-1), ""
 	if maxCharge != nil {
 		low, lowReason = -*maxCharge, batteryCapMax
 	}
 	if !gridCharge {
 		bound, reason := 0.0, batteryCapNoMeasurement
-		if net != nil {
-			bound, reason = min(0, *net), batteryCapGridCharge
+		if bal != nil {
+			bound, reason = bal.bound(true), batteryCapGridCharge
 		}
 		if bound > low {
 			low, lowReason = bound, reason
@@ -289,8 +356,8 @@ func capBatteryPower(power float64, maxCharge, maxDischarge, net *float64, gridC
 	}
 	if !gridDischarge {
 		bound, reason := 0.0, batteryCapNoMeasurement
-		if net != nil {
-			bound, reason = max(0, *net), batteryCapGridDischarge
+		if bal != nil {
+			bound, reason = bal.bound(false), batteryCapGridDischarge
 		}
 		if bound < high {
 			high, highReason = bound, reason
@@ -370,14 +437,23 @@ func (site *Site) applyBatteryPower(total float64) {
 		}
 	}
 
-	var net *float64
+	// the setpoint of the last cycle, if every battery took it
+	site.RLock()
+	last := site.batteryPowerApplied
+	site.RUnlock()
+
+	var bal *batteryPowerBalance
 	if fresh {
-		net = new(state.gridPower + battery)
+		bal = &batteryPowerBalance{grid: state.gridPower, battery: battery}
+		if last.written {
+			bal.prev = last.effective
+		}
 	}
 
 	requested := total
-	total, reason := capBatteryPower(total, charge, discharge, net, site.GetBatteryGridCharge(), site.GetBatteryGridDischarge())
-	site.setBatteryPowerApplied(batteryPowerCap{requested: &requested, effective: new(total), reason: reason})
+	total, reason := capBatteryPower(total, charge, discharge, bal, site.GetBatteryGridCharge(), site.GetBatteryGridDischarge())
+	applied := batteryPowerCap{requested: &requested, effective: new(total), reason: reason, written: len(bb) > 0}
+	defer func() { site.setBatteryPowerApplied(applied) }()
 
 	if site.batteryModeApplied == nil {
 		site.batteryModeApplied = make(map[string]api.BatteryMode)
@@ -389,6 +465,7 @@ func (site *Site) applyBatteryPower(total float64) {
 
 		if b.charge == nil || b.discharge == nil {
 			site.log.ERROR.Printf("battery %s: power limits unknown, no setpoint", title)
+			applied.written = false
 			continue
 		}
 
@@ -400,6 +477,7 @@ func (site *Site) applyBatteryPower(total float64) {
 		bpc, _ := api.Cap[api.BatteryPowerController](b.dev.Instance())
 		if err := site.batteryPowerSetter(b.dev.Config().Name, bpc).SetBatteryPower(power); err != nil {
 			site.log.ERROR.Printf("battery %s: set power: %v", title, err)
+			applied.written = false
 			continue
 		}
 

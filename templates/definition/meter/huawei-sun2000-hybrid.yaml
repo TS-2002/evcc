@@ -72,7 +72,7 @@ params:
     service: modbus/read?address=47082&type=holding&encoding=uint16&scale=0.1&{modbus}
   - name: maxsoc
     service: modbus/read?address=47081&type=holding&encoding=uint16&scale=0.1&{modbus}
-  - name: powercontrol
+  - name: batterypowercontrol
 render: |
   type: custom
   {{- if eq .usage "grid" }}
@@ -660,7 +660,7 @@ render: |
       # single watchdog wraps the ENTIRE 47100 lifecycle, not just case 3. With the power setpoint
       # evcc's control cycle rewrites a forced mode instead (batterytimeout).
       -
-        {{- if not .powercontrol }}
+        {{- if not .batterypowercontrol }}
         source: watchdog
         timeout: 60s # re-write every timeout/2
         reset: [1, 2, 4]
@@ -700,7 +700,7 @@ render: |
                 address: 47100 # Forcible charge/discharge
                 type: writesingle
                 encoding: uint16
-  {{- if and .powercontrol .maxchargepower .maxdischargepower }}
+  {{- if and .batterypowercontrol .maxchargepower .maxdischargepower }}
   # power setpoint in W, positive discharges, negative charges, 0 W holds the battery idle (forced
   # charge with 0 W). Only a charge enables grid charging (47087), before the forced mode. The
   # forced period (47083) is its minimum of 1 minute (batterytimeout): the inverter returns to

@@ -24,7 +24,7 @@ params:
     deprecated: true # read from nameplate
   - name: maxchargerate
   - preset: battery-params
-  - name: powercontrol
+  - name: batterypowercontrol
 render: |
   type: custom
   # sunspec model 20x (int+sf)/ 21x (float) meter
@@ -265,6 +265,15 @@ render: |
             {{- include "modbus-connection" . | indent 10 }}
             id: 1
             value: 124:0:StorCtl_Mod
+        {{- if and .batterypowercontrol .maxchargepower .maxdischargepower }}
+        - source: const
+          value: 0 # PV only, a charge setpoint enabled grid charging
+          set:
+            source: sunspec
+            {{- include "modbus-connection" . | indent 10 }}
+            id: 1
+            value: 124:0:ChaGriSet
+        {{- end }}
         - source: const
           value: 100 # %
           set:
@@ -333,7 +342,7 @@ render: |
             {{- include "modbus-connection" . | indent 10 }}
             id: 1
             value: 124:0:InWRte
-  {{- if and .powercontrol .maxchargepower .maxdischargepower }}
+  {{- if and .batterypowercontrol .maxchargepower .maxdischargepower }}
   # power setpoint in W at the battery, positive discharges, as a rate in 0.01 % of WChaMax:
   # discharging forces InWRte < 0 with the charge limit active, charging OutWRte < 0 with the
   # discharge limit active, 0 W holds with both at 0. The rates come first, the mode last. The
@@ -349,6 +358,7 @@ render: |
         {{- include "modbus-connection" . | indent 6 }}
         id: 1
         value: 124:0:InOutWRte_RvrtTms
+    # grid charging before the rates, so a charge never starts without it
     - source: go # enum point, written as int
       out:
       - name: grid
@@ -359,7 +369,11 @@ render: |
           id: 1
           value: 124:0:ChaGriSet
       script: |
-        1 // grid charging allowed, effective only while a charge is commanded
+        grid := 0 // PV only: the battery never charges from the grid by itself
+        if batteryPower < 0 {
+          grid = 1 // a charge setpoint charges from the grid as well
+        }
+        grid
     - source: go
       in:
       - name: wchamax

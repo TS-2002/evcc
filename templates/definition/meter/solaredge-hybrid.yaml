@@ -32,7 +32,7 @@ params:
     default: 5000
   - name: watchdog
     default: 60s
-  - name: powercontrol
+  - name: batterypowercontrol
   - name: timeout
     deprecated: true
 render: |
@@ -264,7 +264,7 @@ render: |
   # with the power setpoint evcc's control cycle rewrites a mode instead of the watchdog, the
   # inverter ends a command after 0xE00B (batterytimeout)
   batterymode:
-    {{- if not .powercontrol }}
+    {{- if not .batterypowercontrol }}
     source: watchdog
     timeout: {{ .watchdog }}
     reset: 1 # reset watchdog on normal
@@ -559,10 +559,10 @@ render: |
               out := rated
               if limit < out { out = limit }
               out
-  {{- if and .powercontrol .maxchargepower .maxdischargepower }}
+  {{- if and .batterypowercontrol .maxchargepower .maxdischargepower }}
   # power setpoint in W at the battery, positive discharges, made of a command mode and its limits:
-  # charging is mode 3 with the charge limit, discharging mode 4 with the discharge limit, 0 W is
-  # mode 7 with both limits at 0. The limits come first, the command mode last. Discharging is
+  # charging is mode 3 with the charge limit, discharging mode 4 with the discharge limit and the
+  # charge limit at 0, 0 W is mode 7 with both limits at 0. The limits come first, the command mode last. Discharging is
   # exact only while PV and the setpoint stay within the inverter's AC limit. Per the SolarEdge
   # documentation the inverter falls back to the default mode (0xE00A) when no command arrives
   # within the command timeout (0xE00B, batterytimeout); evcc rewrites the setpoint in its
@@ -570,6 +570,33 @@ render: |
   batterypower:
     source: sequence
     set:
+      # without remote control (0xE004 = 4) the inverter ignores the commands: fail instead of writing
+      - source: go
+        in:
+          - name: ctrl
+            type: int
+            config:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 0xE004 # StorageConf_CtrlMode
+                type: holding
+                decode: uint16
+        out:
+          - name: remote
+            type: int
+            config:
+              source: ifelse
+              if:
+                source: sleep
+                duration: 0s
+              else:
+                source: error
+                error: ErrNotAvailable
+        script: |
+          remote := 0
+          if ctrl == 4 { remote = 1 }
+          remote
       - source: const
         value: 7 # Maximize self-consumption
         set:
@@ -615,12 +642,10 @@ render: |
         script: |
           limit := float64({{ .maxchargepower }})
           if rated < limit { limit = rated }
-          out := 0.0
+          out := 0.0 // discharging and 0 W: no charging, also not while the mode changes
           if batteryPower < 0 {
             out = -batteryPower
             if out > limit { out = limit }
-          } else if batteryPower > 0 {
-            out = rated // unblock charging, as for discharge mode
           }
           out
       - source: go

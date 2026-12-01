@@ -405,7 +405,7 @@ params:
       en: Highest power the battery system can charge with. The optimizer plans with charging up to this power. Some devices also use it as grid charging power.
       de: Höchste Leistung, mit der das Batteriesystem laden kann. Der Optimizer plant mit Laden bis zu dieser Leistung. Manche Geräte nutzen diesen Wert auch als Leistung für Netzladen.
     advanced: true
-  - name: powercontrol
+  - name: batterypowercontrol
     type: bool
     usages: ["battery"]
     description:

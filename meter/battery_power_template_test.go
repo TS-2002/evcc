@@ -148,17 +148,26 @@ func TestHuaweiPowerControl(t *testing.T) {
 	require.True(t, ok)
 	h.take()
 
-	// charge: grid charging enabled before the forced charge
+	// grid charging is its own setter, the only writer of 47087: no dimming
+	gc, ok := api.Cap[api.BatteryGridChargeController](m)
+	require.True(t, ok)
+	assert.False(t, api.HasCap[api.Dimmer](m), "dim writes 47087 as well")
+
+	require.NoError(t, gc.SetBatteryGridCharge(true))
+	assert.Equal(t, []regWrite{{47087, []uint16{1}}}, h.take())
+	require.NoError(t, gc.SetBatteryGridCharge(false))
+	assert.Equal(t, []regWrite{{47087, []uint16{0}}}, h.take())
+
+	// charge: the setpoint sequence leaves grid charging alone
 	require.NoError(t, bpc.SetBatteryPower(-3000))
 	w := h.take()
-	assert.Equal(t, []uint16{47247, 47249, 47083, 47246, 47087, 47100}, addrs(w))
+	assert.Equal(t, []uint16{47247, 47249, 47083, 47246, 47100}, addrs(w))
 	assert.Equal(t, []uint16{0, 3000}, written(w, 47247))
 	assert.Equal(t, []uint16{0, 0}, written(w, 47249))
 	assert.Equal(t, []uint16{1}, written(w, 47083))
-	assert.Equal(t, []uint16{1}, written(w, 47087))
 	assert.Equal(t, []uint16{1}, written(w, 47100))
 
-	// discharge, clamped to maxdischargepower: grid charging untouched
+	// discharge, clamped to maxdischargepower
 	require.NoError(t, bpc.SetBatteryPower(9000))
 	w = h.take()
 	assert.Equal(t, []uint16{47247, 47249, 47083, 47246, 47100}, addrs(w))
@@ -170,14 +179,12 @@ func TestHuaweiPowerControl(t *testing.T) {
 	w = h.take()
 	assert.Equal(t, []uint16{0, 0}, written(w, 47247))
 	assert.Equal(t, []uint16{1}, written(w, 47100))
-	assert.Nil(t, written(w, 47087))
 
-	// the charge mode enables grid charging too
+	// neither does the charge mode
 	bc, ok := api.Cap[api.BatteryController](m)
 	require.True(t, ok)
 	require.NoError(t, bc.SetBatteryMode(api.BatteryCharge))
-	w = h.take()
-	assert.Less(t, slices.Index(addrs(w), 47087), slices.Index(addrs(w), 47100))
+	assert.NotContains(t, addrs(h.take()), uint16(47087))
 }
 
 func TestSolarEdgePowerControl(t *testing.T) {
@@ -222,6 +229,14 @@ func TestSolarEdgePowerControl(t *testing.T) {
 	assert.Equal(t, float32sRegs(0), written(w, 0xE00E))
 	assert.Equal(t, float32sRegs(0), written(w, 0xE010))
 	assert.Equal(t, []uint16{7}, written(w, 0xE00D))
+
+	// AC charge policy: always allowed or disabled
+	gc, ok := api.Cap[api.BatteryGridChargeController](m)
+	require.True(t, ok)
+	require.NoError(t, gc.SetBatteryGridCharge(true))
+	assert.Equal(t, []regWrite{{0xE005, []uint16{1}}}, h.take())
+	require.NoError(t, gc.SetBatteryGridCharge(false))
+	assert.Equal(t, []regWrite{{0xE005, []uint16{0}}}, h.take())
 
 	// without remote control: an error, nothing written
 	h.mu.Lock()
@@ -287,6 +302,10 @@ func TestPowerControlOff(t *testing.T) {
 
 		assert.False(t, api.HasCap[api.BatteryPowerController](m), template)
 		assert.False(t, api.HasCap[api.BatteryRefresher](m), template)
+		assert.False(t, api.HasCap[api.BatteryGridChargeController](m), template)
+		if template == "huawei-sun2000-hybrid" {
+			assert.True(t, api.HasCap[api.Dimmer](m), "dim as upstream")
+		}
 	}
 }
 
@@ -331,7 +350,7 @@ func TestVertoPowerControl(t *testing.T) {
 		}
 	}
 
-	// model 124 point offsets as written: RvrtTms, ChaGriSet, InWRte, OutWRte, StorCtl_Mod
+	// model 124 point offsets as written: RvrtTms 13, ChaGriSet 15, InWRte 11, OutWRte 10, StorCtl_Mod 3
 	order := func(w []regWrite) []uint16 {
 		var res []uint16
 		for _, a := range addrs(w) {
@@ -346,37 +365,44 @@ func TestVertoPowerControl(t *testing.T) {
 	require.True(t, ok)
 	h.take()
 
+	// grid charging is its own setter
+	gc, ok := api.Cap[api.BatteryGridChargeController](m)
+	require.True(t, ok)
+	require.NoError(t, gc.SetBatteryGridCharge(true))
+	assert.Equal(t, []uint16{15}, order(h.take()))
+	assert.Equal(t, uint16(1), read().chaGri)
+
 	for _, tc := range []struct {
 		power   float64
 		mode    uint16
 		in, out int16
-		grid    uint16
 	}{
-		{1000, 1, -550, 0, 0},     // 1000 W = 5.50 % of 18176 W, not 6 %
-		{-2000, 2, 0, -1100, 1},   // charge 11.00 %, grid charging only now
-		{0, 3, 0, 0, 0},           // hold
-		{-20000, 2, 0, -10000, 1}, // at most 100 %
+		{1000, 1, -550, 0},     // 1000 W = 5.50 % of 18176 W, not 6 %
+		{-2000, 2, 0, -1100},   // charge 11.00 %
+		{0, 3, 0, 0},           // hold
+		{-20000, 2, 0, -10000}, // at most 100 %
 	} {
 		require.NoError(t, bpc.SetBatteryPower(tc.power))
 
-		assert.Equal(t, []uint16{13, 15, 11, 10, 3}, order(h.take()), "%v W: grid charging and rates before the mode", tc.power)
+		assert.Equal(t, []uint16{13, 11, 10, 3}, order(h.take()), "%v W: rates before the mode, grid charging untouched", tc.power)
 
 		s := read()
 		assert.Equal(t, tc.mode, s.mode, "%v W mode", tc.power)
 		assert.Equal(t, tc.in, s.in, "%v W InWRte", tc.power)
 		assert.Equal(t, tc.out, s.out, "%v W OutWRte", tc.power)
 		assert.Equal(t, uint16(60), s.rvrt, "revert timeout")
-		assert.Equal(t, tc.grid, s.chaGri, "%v W grid charging", tc.power)
+		assert.Equal(t, uint16(1), s.chaGri, "%v W grid charging", tc.power)
 	}
 
-	// normal hands back and disables grid charging
+	// normal hands back, grid charging is left to its setter
 	bc, ok := api.Cap[api.BatteryController](m)
 	require.True(t, ok)
 	require.NoError(t, bc.SetBatteryMode(api.BatteryNormal))
+	assert.NotContains(t, order(h.take()), uint16(15))
+	assert.Equal(t, uint16(0), read().mode)
 
-	s := read()
-	assert.Equal(t, uint16(0), s.mode)
-	assert.Equal(t, uint16(0), s.chaGri)
+	require.NoError(t, gc.SetBatteryGridCharge(false))
+	assert.Equal(t, uint16(0), read().chaGri)
 }
 
 // TestPowerControlNaN guards that with the power setpoint a NaN marker of grid power, battery power and soc reads as

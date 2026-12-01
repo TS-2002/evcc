@@ -265,15 +265,6 @@ render: |
             {{- include "modbus-connection" . | indent 10 }}
             id: 1
             value: 124:0:StorCtl_Mod
-        {{- if and .batterypowercontrol .maxchargepower .maxdischargepower }}
-        - source: const
-          value: 0 # PV only, a charge setpoint enabled grid charging
-          set:
-            source: sunspec
-            {{- include "modbus-connection" . | indent 10 }}
-            id: 1
-            value: 124:0:ChaGriSet
-        {{- end }}
         - source: const
           value: 100 # %
           set:
@@ -358,22 +349,6 @@ render: |
         {{- include "modbus-connection" . | indent 6 }}
         id: 1
         value: 124:0:InOutWRte_RvrtTms
-    # grid charging before the rates, so a charge never starts without it
-    - source: go # enum point, written as int
-      out:
-      - name: grid
-        type: int
-        config:
-          source: sunspec
-          {{- include "modbus-connection" . | indent 8 }}
-          id: 1
-          value: 124:0:ChaGriSet
-      script: |
-        grid := 0 // PV only: the battery never charges from the grid by itself
-        if batteryPower < 0 {
-          grid = 1 // a charge setpoint charges from the grid as well
-        }
-        grid
     - source: go
       in:
       - name: wchamax
@@ -450,6 +425,16 @@ render: |
         }
         mode
   batterytimeout: 60s # InOutWRte_RvrtTms
+  # grid charging, 0 = PV only: evcc enables it while a setpoint holds and the site allows grid charging, written
+  # before the setpoint
+  batterygridcharge:
+    source: convert
+    convert: bool2int
+    set:
+      source: sunspec
+      {{- include "modbus-connection" . | indent 4 }}
+      id: 1
+      value: 124:0:ChaGriSet
   {{- end }}
   {{- include "battery-params" . }}
   {{- end }}

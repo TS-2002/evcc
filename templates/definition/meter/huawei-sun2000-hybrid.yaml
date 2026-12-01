@@ -279,6 +279,8 @@ render: |
     {{- if .batterypowercontrol }}
     nan: false # not read, not 0 W or 0 %
     {{- end }}
+  {{- if not (and .batterypowercontrol .maxchargepower .maxdischargepower) }}
+  # with the power setpoint batterygridcharge is the only writer of 47087
   dim:
     source: ifelse
     if:
@@ -325,6 +327,7 @@ render: |
           type: holding
           decode: uint16
     script: v == 0
+  {{- end }}
   # the sequence hides the switch, so the modes are declared here
   batterymodes: ["normal", "holddischarge", "charge", "holdcharge", "discharge"]
   batterymode:
@@ -446,16 +449,6 @@ render: |
             set:
               source: sequence
               set:
-              # a forced charge without it may neither draw from the grid nor wake a battery in standby
-              - source: const
-                value: 1 # Enable
-                set:
-                  source: modbus
-                  {{- include "modbus" . | indent 16 }}
-                  register:
-                    address: 47087 # Charge from grid
-                    type: writesingle
-                    encoding: uint16
               # register 47075 is range-checked: a maxchargepower above the
               # inverter rated max (37046) is rejected, so clamp before writing
               - source: go
@@ -712,7 +705,7 @@ render: |
                 encoding: uint16
   {{- if and .batterypowercontrol .maxchargepower .maxdischargepower }}
   # power setpoint in W, positive discharges, negative charges, 0 W holds the battery idle (forced
-  # charge with 0 W). Only a charge enables grid charging (47087), before the forced mode. The
+  # charge with 0 W). Grid charging (47087) is batterygridcharge, written before. The
   # forced period (47083) is its minimum of 1 minute (batterytimeout): the inverter returns to
   # self-consumption by itself unless evcc's control cycle rewrites the setpoint before. normal
   # hands control back, stops the forced mode and restores the caps 47075/47077.
@@ -801,30 +794,6 @@ render: |
             address: 47246 # Forcible charge/discharge setting mode
             type: writesingle
             encoding: uint16
-      # only a charge enables grid charging, before the forced mode; it stays enabled, only dim disables it
-      - source: go
-        out:
-          - name: value
-            type: int
-            config:
-              source: ifelse
-              if:
-                source: const
-                value: 1 # Enable
-                set:
-                  source: modbus
-                  {{- include "modbus" . | indent 16 }}
-                  register:
-                    address: 47087 # Charge from grid
-                    type: writesingle
-                    encoding: uint16
-              else:
-                source: sleep
-                duration: 0s
-        script: |
-          charge := 0
-          if int(-batteryPower) > 0 { charge = 1 }
-          charge
       - source: go
         out:
           - name: value
@@ -841,6 +810,17 @@ render: |
           if batteryPower > 0 { mode = 2 } // discharge
           mode
   batterytimeout: 1m # forced period (47083)
+  # evcc enables grid charging while a setpoint holds and the site allows it, before the forced mode
+  batterygridcharge:
+    source: convert
+    convert: bool2int
+    set:
+      source: modbus
+      {{- include "modbus" . | indent 4 }}
+      register:
+        address: 47087 # Charge from grid
+        type: writesingle
+        encoding: uint16
   {{- end }}
   {{- include "battery-params" . }}
   {{- end }}

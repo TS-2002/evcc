@@ -697,6 +697,18 @@ render: |
           }
           mode
   batterytimeout: 60s # 0xE00B
+  # AC charge policy: evcc allows charging from the grid (1 "Always allowed") while a setpoint holds and the site
+  # allows it, written before the setpoint; 0 "Disable" charges from PV only
+  batterygridcharge:
+    source: convert
+    convert: bool2int
+    set:
+      source: modbus
+      {{- include "modbus" . | indent 4 }}
+      register:
+        address: 0xE005 # StorageConf_ACChargePolicy
+        type: writesingle
+        encoding: uint16
   {{- end }}
   {{- include "battery-params" . }}
   {{- end }}

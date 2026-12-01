@@ -180,6 +180,16 @@ func TestHuaweiPowerControl(t *testing.T) {
 	assert.Equal(t, []uint16{0, 0}, written(w, 47247))
 	assert.Equal(t, []uint16{1}, written(w, 47100))
 
+	// fractions are rounded instead of truncated
+	require.NoError(t, bpc.SetBatteryPower(-1234.5))
+	assert.Equal(t, []uint16{0, 1235}, written(h.take(), 47247))
+	require.NoError(t, bpc.SetBatteryPower(-1234.4))
+	assert.Equal(t, []uint16{0, 1234}, written(h.take(), 47247))
+	require.NoError(t, bpc.SetBatteryPower(2000.5))
+	assert.Equal(t, []uint16{0, 2001}, written(h.take(), 47249))
+	require.NoError(t, bpc.SetBatteryPower(0.4))
+	assert.Equal(t, []uint16{0, 0}, written(h.take(), 47249))
+
 	// neither does the charge mode
 	bc, ok := api.Cap[api.BatteryController](m)
 	require.True(t, ok)

@@ -2,15 +2,18 @@ package core
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/evcc-io/evcc/core/keys"
+	"github.com/evcc-io/evcc/core/types"
 )
 
 // cycleState is the measurement of one control cycle, published as one message at its end. Values published one
 // by one arrive in any order and may mix two cycles, these belong together. Signs as everywhere in evcc: grid power
 // positive imports, battery power positive discharges. A value not read in this cycle is left out, never replaced
-// by an old one or 0.
+// by an old one or 0; a NaN marker of the device counts as not read where the template says so. The counter counts
+// sent messages only, the time tells how fresh one is. A site without grid meter never sends.
 type cycleState struct {
 	Cycle             uint64    `json:"cycle"`
 	Time              time.Time `json:"time"`
@@ -41,7 +44,9 @@ func (site *Site) cycleMessage(now time.Time) (cycleState, bool) {
 		BatteryPower: state.battery.Power,
 	}
 
-	if site.batteryConfigured() && state.batterySocFresh {
+	// the summed soc counts a battery without soc as 0
+	if site.batteryConfigured() && state.batterySocFresh && len(state.battery.Devices) == len(site.batteryMeters) &&
+		!slices.ContainsFunc(state.battery.Devices, func(m types.Measurement) bool { return m.Soc == nil }) {
 		res.BatterySoc = new(state.battery.Soc)
 	}
 

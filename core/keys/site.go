@@ -54,6 +54,7 @@ const (
 	BatteryGridDischargeLimit  = "batteryGridDischargeLimit"
 	BatteryGridDischargeActive = "batteryGridDischargeActive"
 	BatteryGridDischarge       = "batteryGridDischarge"
+	BatteryGridCharge          = "batteryGridCharge"
 	BufferSoc                  = "bufferSoc"
 	BufferStartSoc             = "bufferStartSoc"
 
@@ -77,7 +78,11 @@ const (
 	BatteryMode = "batteryMode"
 
 	// external battery control
-	BatteryModeExternal = "batteryModeExternal"
+	BatteryModeExternal  = "batteryModeExternal"
+	BatteryPowerExternal = "batteryPowerExternal"
+
+	// end of a control cycle with its measurement
+	Cycle = "cycle"
 
 	// smart charging
 	SmartCostAvailable           = "smartCostAvailable"           // smart cost available

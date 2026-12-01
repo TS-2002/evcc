@@ -283,6 +283,26 @@
         }
       }
     },
+    "/batterygridcharge/{enable}": {
+      "post": {
+        "operationId": "setBatteryGridCharge",
+        "summary": "Control battery grid charge",
+        "description": "Allow an external battery power setpoint, and the charge mode of a battery with a power setpoint, to charge the home battery from the grid. Off, the setpoint charges at most the surplus measured in the control cycle and the device's grid charging permission stays disabled. Takes effect in the next cycle.",
+        "tags": [
+          "battery"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enable"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/BooleanResult"
+          }
+        }
+      }
+    },
     "/batterygriddischarge/{enable}": {
       "post": {
         "operationId": "setBatteryGridDischarge",
@@ -431,6 +451,41 @@
         "responses": {
           "200": {
             "$ref": "#/components/responses/BatteryModeResult"
+          }
+        }
+      }
+    },
+    "/batterypower": {
+      "delete": {
+        "operationId": "disableExternalBatteryPower",
+        "summary": "Disable external battery power",
+        "description": "Hands the batteries back to normal, default evcc control behavior is restored",
+        "tags": [
+          "battery"
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/NumberResult"
+          }
+        }
+      }
+    },
+    "/batterypower/{power}": {
+      "post": {
+        "operationId": "setExternalBatteryPower",
+        "summary": "Set external battery power",
+        "description": "Sets the power of all batteries with a power setpoint in W, measured at the battery meter: positive discharges, negative charges, 0 holds the battery idle. Each battery is capped at its power limits. No battery mode is written while the setpoint holds, batteries without a power setpoint keep their mode. Replaces the external battery mode. Resets after 60s, the external system has to call this endpoint regularly.",
+        "tags": [
+          "battery"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/signedPower"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/NumberResult"
           }
         }
       }
@@ -4698,6 +4753,18 @@
               "type": "string"
             }
           },
+          "powerControl": {
+            "description": "Battery takes a power setpoint.",
+            "type": "boolean"
+          },
+          "maxChargePower": {
+            "description": "Max charge power in W as read in this cycle.",
+            "type": "number"
+          },
+          "maxDischargePower": {
+            "description": "Max discharge power in W as read in this cycle.",
+            "type": "number"
+          },
           "capacity": {
             "description": "Battery capacity in kWh. Zero when not specified.",
             "type": "number"
@@ -4799,6 +4866,68 @@
           "power",
           "capacity",
           "soc"
+        ]
+      },
+      "Cycle": {
+        "description": "Measurement of one control cycle, published once at its end. A value not read in this cycle is left out.",
+        "type": "object",
+        "properties": {
+          "cycle": {
+            "description": "Cycle counter.",
+            "type": "number"
+          },
+          "time": {
+            "description": "End of the cycle.",
+            "type": "string"
+          },
+          "gridPower": {
+            "description": "Grid power in W, positive imports.",
+            "type": "number"
+          },
+          "batteryPower": {
+            "description": "Battery power in W, positive discharges.",
+            "type": "number"
+          },
+          "batterySoc": {
+            "description": "Battery soc in %, only when read in this cycle.",
+            "type": "number"
+          },
+          "maxChargePower": {
+            "description": "Summed max charge power in W of the batteries with a power setpoint.",
+            "type": "number"
+          },
+          "maxDischargePower": {
+            "description": "Summed max discharge power in W of the batteries with a power setpoint.",
+            "type": "number"
+          },
+          "batteryPowerRequested": {
+            "description": "External battery power setpoint in W of this cycle, positive discharges.",
+            "type": "number"
+          },
+          "batteryPowerEffective": {
+            "description": "Setpoint in W as applied after capping, before the split over the batteries.",
+            "type": "number"
+          },
+          "batteryPowerCapReason": {
+            "description": "Why the setpoint was capped: max, gridCharge, gridDischarge or noMeasurement. Left out when not capped.",
+            "type": "string"
+          },
+          "batteryGridCharge": {
+            "description": "An external battery power setpoint may charge from the grid.",
+            "type": "boolean"
+          },
+          "batteryGridDischarge": {
+            "description": "Home battery is allowed to discharge to the grid.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cycle",
+          "time",
+          "gridPower",
+          "batteryPower",
+          "batteryGridCharge",
+          "batteryGridDischarge"
         ]
       },
       "Meter": {
@@ -5968,6 +6097,14 @@
             "$ref": "#/components/schemas/BatteryMode",
             "description": "Current operation mode of the home battery."
           },
+          "batteryPowerExternal": {
+            "description": "External battery power setpoint in W, positive discharges. Ends a minute after it was last set.",
+            "type": "number"
+          },
+          "cycle": {
+            "$ref": "#/components/schemas/Cycle",
+            "description": "Measurement of the last completed control cycle."
+          },
           "grid": {
             "$ref": "#/components/schemas/Meter",
             "description": "Grid meter data."
@@ -6175,6 +6312,10 @@
           },
           "batteryGridDischarge": {
             "description": "Home battery is allowed to discharge to the grid (experimental).",
+            "type": "boolean"
+          },
+          "batteryGridCharge": {
+            "description": "An external battery power setpoint may charge the home battery from the grid.",
             "type": "boolean"
           },
           "solarAdjusted": {
@@ -6478,6 +6619,16 @@
         "required": true,
         "schema": {
           "$ref": "#/components/schemas/Power"
+        }
+      },
+      "signedPower": {
+        "name": "power",
+        "description": "Power in W, positive discharges, negative charges",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "number",
+          "format": "float"
         }
       },
       "energy": {

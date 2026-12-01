@@ -72,6 +72,8 @@ params:
     service: modbus/read?address=47082&type=holding&encoding=uint16&scale=0.1&{modbus}
   - name: maxsoc
     service: modbus/read?address=47081&type=holding&encoding=uint16&scale=0.1&{modbus}
+  - name: batterypowercontrol
+    usages: ["battery", "grid"]
 render: |
   type: custom
   {{- if eq .usage "grid" }}
@@ -87,6 +89,9 @@ render: |
       register: 37101
       count: 37
     scale: -1
+    {{- if .batterypowercontrol }}
+    nan: false # not read, not 0 W or 0 %
+    {{- end }}
   energy:
     source: modbus
     {{- include "modbus" . | indent 2 }}
@@ -235,6 +240,9 @@ render: |
       register: 37760
       count: 24
     scale: -1
+    {{- if .batterypowercontrol }}
+    nan: false # not read, not 0 W or 0 %
+    {{- end }}
   energy:
     source: modbus
     {{- include "modbus" . | indent 2 }}
@@ -268,6 +276,11 @@ render: |
       register: 37760
       count: 24
     scale: 0.1
+    {{- if .batterypowercontrol }}
+    nan: false # not read, not 0 W or 0 %
+    {{- end }}
+  {{- if not (and .batterypowercontrol .maxchargepower .maxdischargepower) }}
+  # with the power setpoint batterygridcharge is the only writer of 47087
   dim:
     source: ifelse
     if:
@@ -314,6 +327,7 @@ render: |
           type: holding
           decode: uint16
     script: v == 0
+  {{- end }}
   # the sequence hides the switch, so the modes are declared here
   batterymodes: ["normal", "holddischarge", "charge", "holdcharge", "discharge"]
   batterymode:
@@ -646,11 +660,16 @@ render: |
         default:
           source: error
           error: ErrNotAvailable
-      # single watchdog wraps the ENTIRE 47100 lifecycle, not just case 3
-      - source: watchdog
+      # single watchdog wraps the ENTIRE 47100 lifecycle, not just case 3. With the power setpoint
+      # evcc's control cycle rewrites a forced mode instead (batterytimeout), the watchdog stays
+      # whenever the setpoint is not rendered.
+      -
+        {{- if not (and .batterypowercontrol .maxchargepower .maxdischargepower) }}
+        source: watchdog
         timeout: 60s # re-write every timeout/2
         reset: [1, 2, 4]
         set:
+        {{- end }}
           source: switch
           switch:
             - case: 3 # charge
@@ -685,5 +704,155 @@ render: |
                 address: 47100 # Forcible charge/discharge
                 type: writesingle
                 encoding: uint16
+  {{- if and .batterypowercontrol .maxchargepower .maxdischargepower }}
+  # power setpoint in W, positive discharges, negative charges, 0 W holds the battery idle (forced
+  # charge with 0 W). Grid charging (47087) is batterygridcharge, written before. The
+  # forced period (47083) is its minimum of 1 minute (batterytimeout): the inverter returns to
+  # self-consumption by itself unless evcc's control cycle rewrites the setpoint before. normal
+  # hands control back, stops the forced mode and restores the caps 47075/47077.
+  batterypower:
+    source: sequence
+    set:
+      # charge share of the setpoint, clamped to maxchargepower and the rated max
+      - source: go
+        in:
+          - name: rated
+            type: int
+            config:
+              source: cached
+              cache: 1h # rated max is static
+              value:
+                source: modbus
+                {{- include "modbus" . | indent 14 }}
+                register:
+                  address: 37046 # [ESS] Maximum charge power (RO)
+                  type: holding
+                  decode: uint32
+        out:
+          - name: value
+            type: int
+            config:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 47247 # Forcible charge power
+                type: writemultiple
+                encoding: uint32
+        script: |
+          limit := {{ .maxchargepower }}
+          if rated < limit { limit = rated }
+          p := int(-batteryPower + 0.5) // rounded, negative is cut below
+          if p < 0 { p = 0 }
+          if p > limit { p = limit }
+          p
+      # discharge share of the setpoint, clamped to maxdischargepower and the rated max
+      - source: go
+        in:
+          - name: rated
+            type: int
+            config:
+              source: cached
+              cache: 1h # rated max is static
+              value:
+                source: modbus
+                {{- include "modbus" . | indent 14 }}
+                register:
+                  address: 37048 # [ESS] Maximum discharge power (RO)
+                  type: holding
+                  decode: uint32
+        out:
+          - name: value
+            type: int
+            config:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 47249 # Forcible discharge power
+                type: writemultiple
+                encoding: uint32
+        script: |
+          limit := {{ .maxdischargepower }}
+          if rated < limit { limit = rated }
+          p := int(batteryPower + 0.5) // rounded, negative is cut below
+          if p < 0 { p = 0 }
+          if p > limit { p = limit }
+          p
+      - source: const
+        value: 1 # Minutes, the minimum (batterytimeout)
+        set:
+          source: modbus
+          {{- include "modbus" . | indent 8 }}
+          register:
+            address: 47083 # Forced charging and discharging period
+            type: writesingle
+            encoding: uint16
+      - source: const
+        value: 0 # duration
+        set:
+          source: modbus
+          {{- include "modbus" . | indent 8 }}
+          register:
+            address: 47246 # Forcible charge/discharge setting mode
+            type: writesingle
+            encoding: uint16
+      - source: go
+        out:
+          - name: value
+            type: int
+            config:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 47100 # Forcible charge/discharge
+                type: writesingle
+                encoding: uint16
+        script: |
+          mode := 1 // charge, also holds the battery idle at 0 W
+          if int(batteryPower + 0.5) > 0 { mode = 2 } // discharge, rounded as the power
+          mode
+  batterytimeout: 1m # forced period (47083)
+  # a held mode is refreshed by its forced command alone, as the watchdog does without the power setpoint; the hold
+  # modes only write limits the inverter keeps, they need no refresh
+  batteryrefresh:
+    source: switch
+    switch:
+      - case: 3 # charge
+        set:
+          source: const
+          value: 1 # charge
+          set:
+            source: modbus
+            {{- include "modbus" . | indent 10 }}
+            register:
+              address: 47100 # Forcible charge/discharge
+              type: writesingle
+              encoding: uint16
+      - case: 5 # discharge
+        set:
+          source: const
+          value: 2 # discharge
+          set:
+            source: modbus
+            {{- include "modbus" . | indent 10 }}
+            register:
+              address: 47100 # Forcible charge/discharge
+              type: writesingle
+              encoding: uint16
+    default:
+      source: sleep
+      duration: 0s
+  # evcc enables grid charging while a setpoint or the charge mode holds and the site allows it, before the
+  # setpoint and after the mode
+  batterygridcharge:
+    source: convert
+    convert: bool2int
+    set:
+      source: modbus
+      {{- include "modbus" . | indent 4 }}
+      register:
+        address: 47087 # Charge from grid
+        type: writesingle
+        encoding: uint16
+  {{- end }}
   {{- include "battery-params" . }}
   {{- end }}

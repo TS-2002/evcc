@@ -25,7 +25,8 @@ func (site *Site) hasBatteryControl() bool {
 	for _, dev := range site.batteryMeters {
 		meter := dev.Instance()
 
-		if api.HasCap[api.BatteryController](meter) {
+		// a device may take a power setpoint without battery modes
+		if api.HasCap[api.BatteryController](meter) || api.HasCap[api.BatteryPowerController](meter) {
 			return true
 		}
 	}
@@ -62,6 +63,8 @@ func (site *Site) fromTo(requested, m api.BatteryMode) bool {
 }
 
 func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive bool, rate api.Rate) {
+	site.expireBatteryModeExternal()
+
 	batteryMode := site.requiredBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
 
 	// put battery into holddischarge mode when charging is active and HEMS dimmed
@@ -93,14 +96,12 @@ func (site *Site) updateBatteryMode(batteryGridChargeActive, batteryGridDischarg
 func (site *Site) requiredBatteryMode(batteryGridChargeActive, batteryGridDischargeActive bool, rate api.Rate) api.BatteryMode {
 	var res api.BatteryMode
 	batMode := site.GetBatteryMode()
-	extMode := site.GetBatteryModeExternal()
 
-	var extModeReset bool
-	if extMode == api.BatteryUnknown {
-		site.Lock()
-		extModeReset = !site.batteryModeExternalTimer.IsZero()
-		site.Unlock()
-	}
+	// mode and timer as one snapshot, a concurrent call sets both
+	site.RLock()
+	extMode := site.batteryModeExternal
+	extModeReset := extMode == api.BatteryUnknown && !site.batteryModeExternalTimer.IsZero()
+	site.RUnlock()
 
 	keepUnlessModified := func(s api.BatteryMode) api.BatteryMode {
 		return map[bool]api.BatteryMode{false: s, true: api.BatteryUnknown}[batMode == s]
@@ -312,7 +313,8 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 		}
 		deviceMode = applyMode
 
-		if err := batCtrl.SetBatteryMode(deviceMode); err != nil {
+		site.forgetBatteryGridCharge(name)
+		if err := site.batteryModeSetter(name, batCtrl).SetBatteryMode(deviceMode); err != nil {
 			if !errors.Is(err, api.ErrNotAvailable) {
 				return err
 			}

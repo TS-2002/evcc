@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/evcc-io/evcc/cmd/shutdown"
 	"github.com/evcc-io/evcc/core/circuit"
 	"github.com/evcc-io/evcc/core/coordinator"
+	"github.com/evcc-io/evcc/core/guard"
 	"github.com/evcc-io/evcc/core/keys"
 	"github.com/evcc-io/evcc/core/loadpoint"
 	"github.com/evcc-io/evcc/core/metrics"
@@ -93,6 +95,7 @@ type Site struct {
 	batteryGridChargeLimit    *float64 // grid charging limit
 	batteryGridDischargeLimit *float64 // grid discharging (feed-in) limit
 	batteryGridDischarge      bool     // allow battery discharge to grid (experimental)
+	batteryGridCharge         bool     // allow a battery power setpoint to charge from grid
 
 	// grid settings
 	gridExportLimit float64 // static grid export power limit in W, 0 = disabled
@@ -121,6 +124,22 @@ type Site struct {
 	batteryModeExternalTimer time.Time                  // Battery mode timer for external control
 	batteryModeApplied       map[string]api.BatteryMode // Battery mode last applied per battery meter
 
+	batteryPowerExternal      *float64        // external battery power setpoint, positive discharges
+	batteryPowerExternalTimer time.Time       // last refresh of the external setpoint
+	batteryPowerReleased      bool            // power controlled batteries were handed back to normal
+	batteryPowerExcluded      map[string]bool // batteries whose device timeout is too short for the interval
+	batteryPowerApplied       batteryPowerCap // setpoint of this cycle as requested and applied
+	batteryGridChargeApplied  map[string]bool // device grid charging last written per battery meter
+	batteryGridChargeFailed   map[string]bool // device grid charging write failed in the last attempt
+	cycle                     uint64          // control cycles completed
+
+	batteryMu       sync.Mutex // battery part of the control cycle and its release on shutdown
+	batteryShutdown bool       // batteries released on shutdown, the cycle writes no more
+
+	guard          *guard.Guard             // fast guard of the root circuit beside the control cycle
+	batteryWriters map[string]*guard.Writer // write path per guarded battery
+	guardActive    map[string]bool          // batteries with a running guard intervention
+
 	optimizer optimizerState // optimizer runs, cached results and suggestions
 
 	solarScaleCached func() (float64, error) // util.Cached wrapper around querySolarScale
@@ -133,6 +152,12 @@ type siteState struct {
 	excessDCPower float64            // PV excess DC charge power (hybrid only)
 	auxPower      float64            // Aux power
 	battery       types.BatteryState // Battery cached and published state
+
+	// read in this cycle, not estimated or kept from before
+	gridFresh         bool
+	batteryPowerFresh bool
+	batterySocFresh   bool
+	batteriesFresh    []bool // power per battery meter
 }
 
 // state returns a copy of the cached measurement state
@@ -384,15 +409,43 @@ func (site *Site) Boot(log *util.Logger, loadpoints []*Loadpoint, tariffs *tarif
 		site.curtailers = append(site.curtailers, dev)
 	}
 
-	// revert battery mode on shutdown
-	shutdown.Register(func() {
-		if mode := site.GetBatteryMode(); batteryModeModified(mode) {
-			if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
-				site.log.ERROR.Println("battery mode:", err)
-			}
-		}
-	})
+	// every write to a controllable battery goes through its guard writer
+	site.configureGuards()
 
+	// revert battery mode and power setpoint on shutdown
+	shutdown.Register(site.releaseBatteriesOnShutdown)
+
+	return nil
+}
+
+// releaseBatteriesOnShutdown hands a held mode or setpoint back to normal and disables the device grid charging. It
+// waits for a running cycle, later cycles write no more.
+func (site *Site) releaseBatteriesOnShutdown() {
+	site.batteryMu.Lock()
+	defer site.batteryMu.Unlock()
+
+	site.batteryShutdown = true
+
+	if mode := site.GetBatteryMode(); batteryModeModified(mode) || !site.isBatteryPowerReleased() {
+		if err := site.applyBatteryMode(api.BatteryNormal); err != nil {
+			site.log.ERROR.Println("battery mode:", err)
+		}
+	}
+	site.updateBatteryGridCharge(func(string) bool { return false })
+}
+
+// restoreBatteryGridSwitches restores the grid charge and discharge switches, off when never set
+func (site *Site) restoreBatteryGridSwitches() error {
+	if v, err := settings.Bool(keys.BatteryGridDischarge); err == nil {
+		if err := site.SetBatteryGridDischarge(v); err != nil && !errors.Is(err, ErrBatteryControlNotAvailable) {
+			return err
+		}
+	}
+	if v, err := settings.Bool(keys.BatteryGridCharge); err == nil {
+		if err := site.SetBatteryGridCharge(v); err != nil && !errors.Is(err, ErrBatteryControlNotAvailable) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -471,10 +524,8 @@ func (site *Site) restoreSettings() error {
 			return err
 		}
 	}
-	if v, err := settings.Bool(keys.BatteryGridDischarge); err == nil {
-		if err := site.SetBatteryGridDischarge(v); err != nil && !errors.Is(err, ErrBatteryControlNotAvailable) {
-			return err
-		}
+	if err := site.restoreBatteryGridSwitches(); err != nil {
+		return err
 	}
 	if v, err := settings.Float(keys.ResidualPower); err == nil {
 		if err := site.SetResidualPower(v); err != nil {
@@ -659,7 +710,14 @@ func (site *Site) publishLoadpoint(id int, key string, val any) {
 }
 
 func (site *Site) collectMeters(key string, meters []config.Device[api.Meter]) []types.Measurement {
+	mm, _ := site.collectMetersFresh(key, meters)
+	return mm
+}
+
+// collectMetersFresh collects the meters and reports per meter whether its power was read in this cycle
+func (site *Site) collectMetersFresh(key string, meters []config.Device[api.Meter]) ([]types.Measurement, []bool) {
 	mm := make([]types.Measurement, len(meters))
+	fresh := make([]bool, len(meters))
 
 	fun := func(i int, dev config.Device[api.Meter]) {
 		meter := dev.Instance()
@@ -681,6 +739,7 @@ func (site *Site) collectMeters(key string, meters []config.Device[api.Meter]) [
 		power, err := backoff.RetryWithData(meter.CurrentPower, modbus.Backoff())
 		if err == nil {
 			mm[i].Power = power
+			fresh[i] = true
 			site.log.DEBUG.Printf("%s %d power: %.0fW", key, i+1, power)
 		} else if !errors.Is(err, api.ErrNotAvailable) {
 			if b.Len() > 0 {
@@ -717,7 +776,7 @@ func (site *Site) collectMeters(key string, meters []config.Device[api.Meter]) [
 	}
 	wg.Wait()
 
-	return mm
+	return mm, fresh
 }
 
 // updatePvMeters updates pv meters. All measurements are optional.
@@ -791,7 +850,8 @@ func (site *Site) updateBatteryMeters() {
 		return
 	}
 
-	mm := site.collectMeters("battery", site.batteryMeters)
+	mm, powerFresh := site.collectMetersFresh("battery", site.batteryMeters)
+	socFresh := true
 	prev := site.state().battery.Devices
 
 	var maxDischargePower float64
@@ -814,7 +874,14 @@ func (site *Site) updateBatteryMeters() {
 
 				site.log.DEBUG.Printf("battery %d soc: %.0f%%", i+1, batSoc)
 			} else {
-				site.log.ERROR.Printf("battery %d soc: %v", i+1, err)
+				socFresh = false
+
+				// a soc the device marks as not available is expected, a failed read is not
+				if errors.Is(err, api.ErrNotAvailable) {
+					site.log.DEBUG.Printf("battery %d soc: %v", i+1, err)
+				} else {
+					site.log.ERROR.Printf("battery %d soc: %v", i+1, err)
+				}
 
 				// keep the last known soc and capacity, a failed read would otherwise count as 0%
 				if i < len(prev) && prev[i].Soc != nil {
@@ -833,26 +900,31 @@ func (site *Site) updateBatteryMeters() {
 			}
 		}
 
-		if bpl, ok := api.Cap[api.BatteryPowerLimiter](meter); ok && maxDischargePower >= 0 {
-			empty := mm[i].Soc != nil && mm[i].MinSoc != nil && *mm[i].Soc <= *mm[i].MinSoc
+		// power limits, read once per cycle for the discharge cap and the power setpoint
+		if bpl, ok := api.Cap[api.BatteryPowerLimiter](meter); ok {
+			if charge, discharge, err := bpl.GetPowerLimits(); err == nil {
+				mm[i].MaxChargePower, mm[i].MaxDischargePower = new(charge), new(discharge)
+			} else {
+				site.log.ERROR.Printf("battery %d power limits: %v", i+1, err)
+			}
+		}
 
+		if maxDischargePower >= 0 && mm[i].MaxDischargePower != nil {
+			empty := mm[i].Soc != nil && mm[i].MinSoc != nil && *mm[i].Soc <= *mm[i].MinSoc
 			if !empty {
-				_, discharge, err := bpl.GetPowerLimits()
-				if err != nil {
-					site.log.ERROR.Printf("battery %d power limits: %v", i+1, err)
-					maxDischargePower = -1 // unknown limit disables the cap
-				} else {
-					maxDischargePower += discharge
-				}
+				maxDischargePower += *mm[i].MaxDischargePower
 			}
 		} else {
-			maxDischargePower = -1 // any battery without a limit disables the cap
+			maxDischargePower = -1 // any battery without a known limit disables the cap
 		}
 
 		ctrl, controllable := api.Cap[api.BatteryController](meter)
 		mm[i].Controllable = new(controllable)
 		if controllable {
 			mm[i].Modes = lo.Map(ctrl.BatteryModes(), func(m api.BatteryMode, _ int) string { return m.String() })
+		}
+		if site.batteryPowerControl(dev) {
+			mm[i].PowerControl = new(true)
 		}
 	}
 
@@ -903,6 +975,9 @@ func (site *Site) updateBatteryMeters() {
 		return *m.ReturnEnergy
 	})
 	site.battery.Devices = mm
+	site.batteryPowerFresh = !slices.Contains(powerFresh, false)
+	site.batteriesFresh = powerFresh
+	site.batterySocFresh = socFresh && !socFailed
 
 	battery := site.battery
 	site.Unlock()
@@ -1032,6 +1107,10 @@ func (site *Site) updateExtMeters() {
 
 // updateGridMeter updates grid meter
 func (site *Site) updateGridMeter() error {
+	site.Lock()
+	site.gridFresh = false
+	site.Unlock()
+
 	if site.gridMeter == nil {
 		return nil
 	}
@@ -1047,11 +1126,13 @@ func (site *Site) updateGridMeter() error {
 		mm.Power = res
 
 		site.Lock()
-		site.gridPower = res
+		site.gridPower, site.gridFresh = res, true
 		site.Unlock()
 
 		site.log.DEBUG.Printf("grid power: %.0fW", res)
-	} else if !errors.Is(err, api.ErrNotAvailable) {
+	} else if !errors.Is(err, api.ErrNotAvailable) || site.hasBatteryPowerControl() {
+		// with the power setpoint the grid meter marks a value it did not measure as not available: like a failed
+		// read, neither kept in the balance nor published as 0 W
 		return fmt.Errorf("grid power: %v", err)
 	}
 
@@ -1359,8 +1440,9 @@ func (site *Site) update(lp updater) {
 	site.updateCircuits()
 	site.applyHemsLimits()
 
-	if state, err := site.updateMeters(); err != nil {
-		site.log.ERROR.Println(err)
+	state, meterErr := site.updateMeters()
+	if meterErr != nil {
+		site.log.ERROR.Println(meterErr)
 	} else {
 		if sponsor.IsAuthorized() && optimizerEnabled() {
 			site.reapplySuggestions(time.Now())
@@ -1390,7 +1472,7 @@ func (site *Site) update(lp updater) {
 	}
 	site.publish(keys.BatteryGridDischargeActive, batteryGridDischargeActive)
 
-	site.updateBatteryMode(batteryGridChargeActive, batteryGridDischargeActive, rate)
+	site.updateBatteries(batteryGridChargeActive, batteryGridDischargeActive, rate)
 
 	// re-evaluate against the updated loadpoint state
 	site.publishSuggestions()
@@ -1399,6 +1481,11 @@ func (site *Site) update(lp updater) {
 
 	// slot from cycle start, all collectors have persisted the previous one by now
 	site.publish(keys.HistoryUpdated, slot)
+
+	// last: one message with this cycle's measurement, none without one
+	if meterErr == nil {
+		site.publishCycle(time.Now())
+	}
 }
 
 // updatePower calculates the site power balance and updates the given loadpoint
@@ -1495,6 +1582,7 @@ func (site *Site) prepare() {
 	site.publish(keys.BatteryMode, site.batteryMode)
 	site.publish(keys.BatteryDischargeControl, site.batteryDischargeControl)
 	site.publish(keys.BatteryGridDischarge, site.batteryGridDischarge)
+	site.publish(keys.BatteryGridCharge, site.batteryGridCharge)
 	site.publish(keys.SolarAdjusted, site.solarAdjusted)
 	site.publish(keys.ResidualPower, site.GetResidualPower())
 	site.publish(keys.GridExportLimit, site.GetGridExportLimit())
@@ -1622,6 +1710,10 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 	if max := 30 * time.Second; interval < max {
 		site.log.INFO.Printf("interval <%.0fs can lead to unexpected behavior, see https://docs.evcc.io/docs/reference/configuration/interval", max.Seconds())
 	}
+
+	site.checkBatteryTimeouts(interval)
+	site.checkGridMeterPowerControl()
+	site.runGuard(stopC)
 
 	loadpointChan := make(chan updater)
 	if site.IsConfigured() {

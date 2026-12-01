@@ -227,6 +227,10 @@ export interface State {
   battery?: Battery;
   /** Current operation mode of the home battery. */
   batteryMode?: BATTERY_MODE;
+  /** External battery power setpoint in W, positive discharges. Ends a minute after it was last set. */
+  batteryPowerExternal?: number;
+  /** Measurement of the last completed control cycle. */
+  cycle?: Cycle;
   /** Grid meter data. */
   grid?: Meter;
   /** A grid meter is configured. */
@@ -319,6 +323,8 @@ export interface State {
   batteryDischargeControl?: boolean;
   /** Home battery is allowed to discharge to the grid (experimental). */
   batteryGridDischarge?: boolean;
+  /** An external battery power setpoint may charge the home battery from the grid. */
+  batteryGridCharge?: boolean;
   /** Solar forecast is adjusted to real production data (experimental). */
   solarAdjusted?: boolean;
   /** Price or emission limit for charging the home battery from grid. */
@@ -1298,6 +1304,34 @@ export interface LoadpointSuggestion {
   actionable?: boolean;
 }
 
+/** Measurement of one control cycle, published once at its end. A value not read in this cycle is left out. */
+export interface Cycle {
+  /** Cycle counter. */
+  cycle: number;
+  /** End of the cycle. */
+  time: string;
+  /** Grid power in W, positive imports. */
+  gridPower: number;
+  /** Battery power in W, positive discharges. */
+  batteryPower: number;
+  /** Battery soc in %, only when read in this cycle. */
+  batterySoc?: number;
+  /** Summed max charge power in W of the batteries with a power setpoint. */
+  maxChargePower?: number;
+  /** Summed max discharge power in W of the batteries with a power setpoint. */
+  maxDischargePower?: number;
+  /** External battery power setpoint in W of this cycle, positive discharges. */
+  batteryPowerRequested?: number;
+  /** Setpoint in W as applied after capping, before the split over the batteries. */
+  batteryPowerEffective?: number;
+  /** Why the setpoint was capped: max, gridCharge, gridDischarge or noMeasurement. Left out when not capped. */
+  batteryPowerCapReason?: string;
+  /** An external battery power setpoint may charge from the grid. */
+  batteryGridCharge: boolean;
+  /** Home battery is allowed to discharge to the grid. */
+  batteryGridDischarge: boolean;
+}
+
 /** Measurement data of a single home battery meter. */
 export interface BatteryMeter extends Meter {
   /** Charge level in %. */
@@ -1306,6 +1340,12 @@ export interface BatteryMeter extends Meter {
   controllable: boolean;
   /** Battery modes supported by the device. */
   modes?: string[];
+  /** Battery takes a power setpoint. */
+  powerControl?: boolean;
+  /** Max charge power in W as read in this cycle. */
+  maxChargePower?: number;
+  /** Max discharge power in W as read in this cycle. */
+  maxDischargePower?: number;
   /** Battery capacity in kWh. Zero when not specified. */
   capacity: number;
   /** Minimum soc (reserve) in % as configured on the device. */

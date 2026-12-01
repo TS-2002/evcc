@@ -7,7 +7,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatterySocLimiter,Circuit,Dimmer,HEMS,Tariff
+//go:generate go tool mockgen -package api -destination mock.go github.com/evcc-io/evcc/api Charger,ChargeState,CurrentLimiter,PowerLimiter,CurrentGetter,PhaseSwitcher,PhaseGetter,FeatureDescriber,Identifier,Meter,MeterEnergy,MeterReturnEnergy,PhaseCurrents,Vehicle,ConnectionTimer,ChargeRater,Battery,BatteryController,BatteryPowerController,BatteryGridChargeController,BatteryRefresher,BatterySocLimiter,Circuit,Dimmer,HEMS,Tariff
 
 // Meter provides total active power in W
 type Meter interface {
@@ -87,6 +87,27 @@ type CurrentGetter interface {
 type BatteryController interface {
 	BatteryModes() []BatteryMode
 	SetBatteryMode(BatteryMode) error
+}
+
+// BatteryPowerController optionally sets the home battery power in W, measured at the battery meter: positive
+// discharges, negative charges, 0 holds the battery idle. A battery mode ends the setpoint, BatteryNormal hands
+// control back to the device.
+type BatteryPowerController interface {
+	SetBatteryPower(power float64) error
+}
+
+// BatteryGridChargeController optionally enables the device's own permission to charge the home battery from the
+// grid. It is enabled only while a power setpoint or the charge mode holds and grid charging is allowed for the site.
+type BatteryGridChargeController interface {
+	SetBatteryGridCharge(enable bool) error
+}
+
+// BatteryRefresher optionally rewrites the held battery mode or power setpoint before the device's own fallback ends
+// it after BatteryTimeout. It is called once per control cycle and is the only refresh: if the cycle stops, the
+// device falls back to its own control.
+type BatteryRefresher interface {
+	BatteryTimeout() time.Duration
+	RefreshBattery() error
 }
 
 // Charger provides current charging status and enable/disable charging

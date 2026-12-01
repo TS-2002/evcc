@@ -119,6 +119,10 @@ type API interface {
 	SetBatteryDischargeControl(bool) error
 	GetBatteryGridDischarge() bool
 	SetBatteryGridDischarge(bool) error
+	// GetBatteryGridCharge returns whether a battery power setpoint may charge from the grid
+	GetBatteryGridCharge() bool
+	// SetBatteryGridCharge sets whether a battery power setpoint may charge from the grid
+	SetBatteryGridCharge(bool) error
 
 	//
 	// battery control external
@@ -126,6 +130,10 @@ type API interface {
 
 	// GetBatteryModeExternal returns the external battery mode
 	GetBatteryModeExternal() api.BatteryMode
+	// GetBatteryPowerExternal returns the external battery power setpoint in W, positive discharges, nil without one
+	GetBatteryPowerExternal() *float64
+	// SetBatteryPowerExternal sets the external battery power setpoint in W, positive discharges, nil releases it
+	SetBatteryPowerExternal(*float64) error
 	// SetBatteryModeExternal sets the external battery mode
 	SetBatteryModeExternal(api.BatteryMode) error
 }

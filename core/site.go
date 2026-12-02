@@ -1641,8 +1641,11 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 
 	site.update(<-loadpointChan) // start immediately
 
+	active := site.activeLoadpoints()
+	var priority circuitPriority[*Loadpoint]
+
 	// the loop below updates one loadpoint per interval, don't let the others wait for their turn after startup
-	for _, lp := range startupOrder(site.activeLoadpoints()) {
+	for _, lp := range startupOrder(active) {
 		select {
 		case <-stopC:
 			return
@@ -1655,7 +1658,12 @@ func (site *Site) Run(stopC chan struct{}, interval time.Duration) {
 	for tick := time.Tick(interval); ; {
 		select {
 		case <-tick:
-			site.update(<-loadpointChan)
+			// an overloaded circuit visits its charging loadpoints lowest priority first, the regular order resumes afterwards
+			if j, ok := priority.next(active); ok {
+				site.update(active[j])
+			} else {
+				site.update(<-loadpointChan)
+			}
 		case lp := <-site.lpUpdateChan:
 			site.update(lp.dequeued())
 		case <-stopC:

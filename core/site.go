@@ -1666,8 +1666,13 @@ func (site *Site) loopLoadpoints(next chan<- updater) {
 			})
 			next <- nil
 		} else {
-			for _, lp := range active {
-				next <- lp
+			// an overloaded circuit reduces its lowest priority loadpoint first, the regular order resumes afterwards
+			for i := 0; i < len(active); {
+				j := nextLoadpointIndex(active, i)
+				next <- active[j]
+				if j == i {
+					i++
+				}
 			}
 		}
 	}

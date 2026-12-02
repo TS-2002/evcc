@@ -83,6 +83,16 @@ func TestCircuitPriority(t *testing.T) {
 		assert.Equal(t, []int{0, 1}, p.run(lps, &i, 2, nil))
 	})
 
+	t.Run("permanent overload with stuck loadpoints starves no loadpoint", func(t *testing.T) {
+		// circuit power never drops, e.g. a stale meter value or loadpoints that cannot be reduced
+		c := overloaded()
+		lps := []*priorityLoad{{c, 5000, 1}, {c, 5000, 0}, {c, 0, 0}, {ok, 5000, 0}}
+		var p circuitPriority[*priorityLoad]
+		i := 0
+		// each loadpoint is updated within (charging loadpoints + 1) * loadpoints steps
+		assert.Equal(t, []int{1, 0, 0, 1, 0, 1, 1, 0, 2, 1, 0, 3}, p.run(lps, &i, 12, nil))
+	})
+
 	t.Run("equal priority follows loadpoint order", func(t *testing.T) {
 		c := overloaded()
 		lps := []*priorityLoad{{c, 5000, 0}, {c, 0, 0}, {c, 5000, 0}, {c, 5000, 0}}

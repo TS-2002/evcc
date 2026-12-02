@@ -72,7 +72,8 @@ func overloadedLoadpoints[T circuitPriorityLoad](loadpoints []T, i int) []int {
 // circuitOverloaded returns true if the circuit or any of its parents exceeds a limit it reduces against
 func circuitOverloaded(c api.Circuit) bool {
 	for ; c != nil; c = c.GetParent() {
-		if limit := c.EffectiveMaxPower(); limit != 0 && c.GetChargePower() > limit {
+		// the import limit includes the slot budget, as in ValidatePower
+		if limit := c.ImportLimit(); limit != 0 && c.GetChargePower() > limit {
 			return true
 		}
 		if limit := c.GetMaxCurrent(); limit != 0 && c.GetMaxPhaseCurrent() > limit {

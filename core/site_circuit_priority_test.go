@@ -11,6 +11,7 @@ type priorityCircuit struct {
 	api.Circuit
 	parent              api.Circuit
 	power, maxPower     float64
+	budget              float64
 	current, maxCurrent float64
 }
 
@@ -20,7 +21,13 @@ func (c *priorityCircuit) GetParent() api.Circuit {
 	}
 	return c.parent
 }
-func (c *priorityCircuit) EffectiveMaxPower() float64  { return c.maxPower }
+func (c *priorityCircuit) EffectiveMaxPower() float64 { return c.maxPower }
+func (c *priorityCircuit) ImportLimit() float64 {
+	if c.budget != 0 && (c.maxPower == 0 || c.budget < c.maxPower) {
+		return c.budget
+	}
+	return c.maxPower
+}
 func (c *priorityCircuit) GetChargePower() float64     { return c.power }
 func (c *priorityCircuit) GetMaxCurrent() float64      { return c.maxCurrent }
 func (c *priorityCircuit) GetMaxPhaseCurrent() float64 { return c.current }
@@ -104,6 +111,14 @@ func TestCircuitPriority(t *testing.T) {
 		var p circuitPriority[*priorityLoad]
 		i := 0
 		assert.Equal(t, []int{2, 1, 0, 2}, p.run(lps, &i, 4, nil))
+	})
+
+	t.Run("exceeded slot budget alone starts a pass", func(t *testing.T) {
+		c := &priorityCircuit{power: 9000, maxPower: 10000, budget: 8000}
+		lps := []*priorityLoad{{c, 5000, 1}, {c, 5000, 0}}
+		var p circuitPriority[*priorityLoad]
+		i := 0
+		assert.Equal(t, []int{1, 0, 0}, p.run(lps, &i, 3, nil))
 	})
 
 	t.Run("loadpoint that stops charging is skipped in the pass", func(t *testing.T) {

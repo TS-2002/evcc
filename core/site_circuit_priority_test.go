@@ -35,73 +35,82 @@ func (lp *priorityLoad) GetCircuit() api.Circuit { return lp.circuit }
 func (lp *priorityLoad) GetChargePower() float64 { return lp.power }
 func (lp *priorityLoad) EffectivePriority() int  { return lp.priority }
 
-func TestNextLoadpointIndex(t *testing.T) {
-	overloaded := &priorityCircuit{power: 12000, maxPower: 10000}
+// run returns the loadpoints updated in n steps, advancing the regular index like loopLoadpoints
+func (p *circuitPriority[T]) run(lps []T, i *int, n int, step func()) []int {
+	var res []int
+	for range n {
+		j, regular := p.next(lps, *i)
+		res = append(res, j)
+		if regular {
+			*i = (*i + 1) % len(lps)
+		}
+		if step != nil {
+			step()
+		}
+	}
+	return res
+}
+
+func TestCircuitPriority(t *testing.T) {
+	overloaded := func() *priorityCircuit { return &priorityCircuit{power: 12000, maxPower: 10000} }
 	ok := &priorityCircuit{power: 8000, maxPower: 10000}
 
-	// regular order, as without circuits
-	order := func(lps []*priorityLoad) []int {
-		var res []int
-		for i := range lps {
-			res = append(res, nextLoadpointIndex(lps, i))
-		}
-		return res
-	}
-
-	t.Run("overload picks lowest priority", func(t *testing.T) {
-		lps := []*priorityLoad{
-			{overloaded, 5000, 1},
-			{overloaded, 5000, 0},
-		}
-		assert.Equal(t, 1, nextLoadpointIndex(lps, 0))
-		assert.Equal(t, 1, nextLoadpointIndex(lps, 1))
+	t.Run("persistent overload: one pass, one regular step, new pass", func(t *testing.T) {
+		c := overloaded()
+		lps := []*priorityLoad{{c, 5000, 2}, {c, 5000, 0}, {c, 5000, 1}}
+		var p circuitPriority[*priorityLoad]
+		i := 0
+		assert.Equal(t, []int{1, 2, 0, 0, 1, 2, 0, 1}, p.run(lps, &i, 8, nil))
+		assert.Equal(t, 2, i)
 	})
 
-	t.Run("lowest priority not charging picks next priority", func(t *testing.T) {
-		lps := []*priorityLoad{
-			{overloaded, 5000, 2},
-			{overloaded, 0, 0},
-			{overloaded, 5000, 1},
-		}
-		assert.Equal(t, 2, nextLoadpointIndex(lps, 0))
+	t.Run("overload ends after first reduction: regular order resumes in place", func(t *testing.T) {
+		c := overloaded()
+		lps := []*priorityLoad{{c, 5000, 2}, {c, 5000, 1}, {c, 5000, 0}}
+		var p circuitPriority[*priorityLoad]
+		i := 1
+		assert.Equal(t, []int{2, 1, 2, 0}, p.run(lps, &i, 4, func() { c.power = 9000 }))
 	})
 
-	t.Run("no overload keeps regular order", func(t *testing.T) {
-		lps := []*priorityLoad{
-			{ok, 5000, 1},
-			{ok, 5000, 0},
-			{nil, 5000, 0},
-		}
-		assert.Equal(t, []int{0, 1, 2}, order(lps))
+	t.Run("stuck lowest priority loadpoint is not picked twice in a row", func(t *testing.T) {
+		c := overloaded()
+		lps := []*priorityLoad{{c, 5000, 0}, {c, 5000, 1}}
+		var p circuitPriority[*priorityLoad]
+		i := 0
+		// loadpoint 0 keeps drawing power: the pass moves on to loadpoint 1 anyway
+		assert.Equal(t, []int{0, 1}, p.run(lps, &i, 2, nil))
 	})
 
-	t.Run("equal priority picks next charging in regular order", func(t *testing.T) {
-		lps := []*priorityLoad{
-			{overloaded, 5000, 0},
-			{overloaded, 0, 0},
-			{overloaded, 5000, 0},
-		}
-		assert.Equal(t, 0, nextLoadpointIndex(lps, 0))
-		assert.Equal(t, 2, nextLoadpointIndex(lps, 1))
-		assert.Equal(t, 2, nextLoadpointIndex(lps, 2))
+	t.Run("equal priority follows regular order", func(t *testing.T) {
+		c := overloaded()
+		lps := []*priorityLoad{{c, 5000, 0}, {c, 0, 0}, {c, 5000, 0}, {c, 5000, 0}}
+		var p circuitPriority[*priorityLoad]
+		i := 2
+		assert.Equal(t, []int{2, 3, 0, 2}, p.run(lps, &i, 4, nil))
 	})
 
-	t.Run("overload without charging loadpoint keeps regular order", func(t *testing.T) {
-		lps := []*priorityLoad{
-			{overloaded, 0, 1},
-			{overloaded, 0, 0},
-		}
-		assert.Equal(t, []int{0, 1}, order(lps))
+	t.Run("no charging loadpoint keeps regular order", func(t *testing.T) {
+		c := overloaded()
+		lps := []*priorityLoad{{c, 0, 1}, {c, 0, 0}, {ok, 5000, 0}, {nil, 5000, 0}}
+		var p circuitPriority[*priorityLoad]
+		i := 0
+		assert.Equal(t, []int{0, 1, 2, 3, 0}, p.run(lps, &i, 5, nil))
 	})
 
-	t.Run("overloaded parent and current limit", func(t *testing.T) {
+	t.Run("overloaded parent selects loadpoints of its child", func(t *testing.T) {
 		parent := &priorityCircuit{current: 40, maxCurrent: 32}
 		child := &priorityCircuit{parent: parent}
-		lps := []*priorityLoad{
-			{ok, 5000, 0},
-			{child, 5000, 2},
-			{child, 5000, 1},
-		}
-		assert.Equal(t, 2, nextLoadpointIndex(lps, 0))
+		lps := []*priorityLoad{{ok, 5000, 0}, {child, 5000, 2}, {child, 5000, 1}}
+		var p circuitPriority[*priorityLoad]
+		i := 0
+		assert.Equal(t, []int{2, 1, 0, 2}, p.run(lps, &i, 4, nil))
+	})
+
+	t.Run("loadpoint that stops charging is skipped in the pass", func(t *testing.T) {
+		c := overloaded()
+		lps := []*priorityLoad{{c, 5000, 0}, {c, 5000, 1}, {c, 5000, 2}}
+		var p circuitPriority[*priorityLoad]
+		i := 0
+		assert.Equal(t, []int{0, 2, 0}, p.run(lps, &i, 3, func() { lps[1].power = 0 }))
 	})
 }

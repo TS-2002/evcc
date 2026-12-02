@@ -1608,6 +1608,7 @@ func (site *Site) Prepare(valueChan chan<- util.Param, pushChan chan<- messenger
 func (site *Site) loopLoadpoints(next chan<- updater) {
 	var logOnce sync.Once
 	active := site.activeLoadpoints()
+	var priority circuitPriority[*Loadpoint]
 
 	for {
 		// optimizer runs on its own cadence, checked once per loadpoint cycle
@@ -1620,8 +1621,13 @@ func (site *Site) loopLoadpoints(next chan<- updater) {
 			})
 			next <- nil
 		} else {
-			for _, lp := range active {
-				next <- lp
+			// an overloaded circuit visits its charging loadpoints lowest priority first, the regular order resumes afterwards
+			for i := 0; i < len(active); {
+				j, regular := priority.next(active, i)
+				next <- active[j]
+				if regular {
+					i++
+				}
 			}
 		}
 	}
